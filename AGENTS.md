@@ -52,6 +52,7 @@ Read the documents needed for the task:
 
 For work in another repository, read that repository's applicable instructions.
 Operational details and private handoffs belong to the relevant local environment.
+Before accessing a deployed instance, read `.local-notes/AGENTS.md` if present.
 
 ## Implementation and verification
 

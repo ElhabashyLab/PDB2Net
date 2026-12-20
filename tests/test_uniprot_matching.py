@@ -120,7 +120,7 @@ def test_direct_annotation_preserves_authoritative_identity_and_chain_evidence(
         return {key: uniprot_matcher._no_hit_outcome() for key, _seq, _label in queries}
 
     monkeypatch.setattr(uniprot_matcher, "_run_blastp_swissprot_batch", no_hit)
-    monkeypatch.setattr(uniprot_matcher, "_cache_get", lambda _key: (False, None))
+    monkeypatch.setattr(uniprot_matcher, "_cache_get", lambda _key: None)
     monkeypatch.setattr(uniprot_matcher, "_cache_put", lambda *_args: None)
     monkeypatch.setattr(uniprot_matcher, "_lookup_direct_uniprot_name", lambda _acc: None)
     monkeypatch.setitem(uniprot_matcher.config, "diamond", {"enabled": False})
@@ -377,7 +377,7 @@ def test_swissprot_batch_uses_one_multifasta_process_for_same_task_group(
         output_path = Path(cmd[cmd.index("-out") + 1])
         output_path.write_text(
             "q000000\tsp|P11111|SYNTH_TEST\t99.0\t100\t1\t100\t100\t100\t1e-70\t230\t"
-            "sp|P11111|SYNTH_TEST Synthetic Swiss-Prot enzyme OS=Testus exampleus\n",
+            "sp|P11111|SYNTH_TEST Synthetic Swiss-Prot enzyme OS=Testus exampleus\t99\n",
             encoding="utf-8",
         )
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -631,7 +631,7 @@ def test_search_error_is_not_cached_or_forwarded_to_diamond(monkeypatch: pytest.
     def fail_diamond(*_args, **_kwargs):
         raise AssertionError("DIAMOND must not run after a Swiss-Prot process error")
 
-    monkeypatch.setattr(uniprot_matcher, "_cache_get", lambda _key: (False, None))
+    monkeypatch.setattr(uniprot_matcher, "_cache_get", lambda _key: None)
     monkeypatch.setattr(
         uniprot_matcher,
         "_cache_put",
@@ -670,7 +670,7 @@ def test_search_error_is_not_cached_or_forwarded_to_diamond(monkeypatch: pytest.
 
 
 def test_diamond_error_after_real_swissprot_miss_is_not_cached(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(uniprot_matcher, "_cache_get", lambda _key: (False, None))
+    monkeypatch.setattr(uniprot_matcher, "_cache_get", lambda _key: None)
     monkeypatch.setattr(
         uniprot_matcher,
         "_cache_put",
@@ -714,8 +714,8 @@ def test_diamond_error_after_real_swissprot_miss_is_not_cached(monkeypatch: pyte
 
 
 def test_legitimate_no_hit_is_persistently_cacheable(monkeypatch: pytest.MonkeyPatch) -> None:
-    cache_writes: list[tuple[str, BlastHit | None]] = []
-    monkeypatch.setattr(uniprot_matcher, "_cache_get", lambda _key: (False, None))
+    cache_writes = []
+    monkeypatch.setattr(uniprot_matcher, "_cache_get", lambda _key: None)
     monkeypatch.setattr(uniprot_matcher, "_cache_put", lambda key, hit: cache_writes.append((key, hit)))
     monkeypatch.setattr(
         uniprot_matcher,
@@ -745,7 +745,7 @@ def test_legitimate_no_hit_is_persistently_cacheable(monkeypatch: pytest.MonkeyP
     parallel_blast_search(parsed_data, max_workers=1)
 
     assert len(cache_writes) == 1
-    assert cache_writes[0][1] is None
+    assert cache_writes[0][1] == uniprot_matcher._no_hit_outcome()
 
 
 def test_cache_signature_tracks_result_policies_but_not_chunk_sizes(
@@ -821,7 +821,7 @@ def test_cache_signature_tracks_every_blast_component_and_reference_manifest(
 
     assert component_changed != baseline
     assert uniprot_matcher._db_signature() != component_changed
-    assert uniprot_matcher._search_policy_payload()["swissprot"]["selection_policy"]["version"] == 4
+    assert uniprot_matcher._search_policy_payload()["swissprot"]["selection_policy"]["version"] == 5
 
 
 def _swissprot_row(accession: str, *, pident: float = 100.0, bitscore: float = 250.0) -> str:

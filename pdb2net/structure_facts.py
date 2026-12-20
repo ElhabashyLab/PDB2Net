@@ -122,12 +122,16 @@ def validate_facts(value):
     return value
 
 
-def materialize_facts(value, *, use_embedded_sifts=True):
+def materialize_facts(value, *, use_embedded_sifts=True, native_source=None):
+    from .native_sources import validated_taxids
     from .network_annotations import apply_embedded_annotations, embedded_annotation_counts
     value = validate_facts(value)
     identity = value["structure_identity"]
+    taxids = validated_taxids(value, native_source)
     chains = copy.deepcopy(value["chains"])
     for chain in chains:
+        if chain["chain_id"] in taxids:
+            chain["native_taxid"] = taxids[chain["chain_id"]]
         chain.update(molecule_name="UNKNOWN", molecule_type="UNKNOWN", uniprot_id=None)
     apply_embedded_annotations(chains, {"by_chain": {c["chain_id"]: c["embedded_annotations"] for c in chains}},
                                use_embedded_sifts=use_embedded_sifts)

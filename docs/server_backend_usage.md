@@ -113,6 +113,9 @@ mechanism for installed worker packages.
 - `PDB2NET_UNIPROT_FASTA`: Swiss-Prot FASTA
 - `PDB2NET_BLAST_DB`: folder containing `uniprot_db.pin`, `uniprot_db.phr`,
   and `uniprot_db.psq`
+- `PDB2NET_TAXONOMY` points to the optional [NCBI lineage snapshot](runtime-reference-decisions.md).
+  Pin it with the other references. The `annotations.swissprot` summary reports
+  effective selection settings, taxonomy digest, source coverage and decisions.
 - `PDB2NET_BLASTP`: `blastp` executable path or command name
 - `PDB2NET_BLAST_CACHE_PATH`: writable SQLite cache path, recommended for
   server deployments

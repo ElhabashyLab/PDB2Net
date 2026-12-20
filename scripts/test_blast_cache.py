@@ -33,18 +33,17 @@ def main() -> int:
             matched_id="P12345",
             representative_accession="P12345",
         )
-        matcher._cache_put("positive-seq", hit)
-        matcher._cache_put("negative-seq", None)
+        positive = matcher._SearchOutcome("hit", hit, reason="observed_identity95")
+        negative = matcher._SearchOutcome("no_hit", reason="multiple_full_observed_matches")
+        matcher._cache_put("positive-seq", positive)
+        matcher._cache_put("negative-seq", negative)
 
         # Reopen to prove entries were committed to disk, not only kept in memory.
         _reset_cache(cache_path)
-        positive_cached, positive_hit = matcher._cache_get("positive-seq")
-        negative_cached, negative_hit = matcher._cache_get("negative-seq")
-
-        if not positive_cached or positive_hit != hit:
-            raise AssertionError(f"positive cache entry mismatch: {positive_cached=} {positive_hit=}")
-        if not negative_cached or negative_hit is not None:
-            raise AssertionError(f"negative cache entry mismatch: {negative_cached=} {negative_hit=}")
+        if matcher._cache_get("positive-seq") != positive:
+            raise AssertionError("positive cache entry mismatch")
+        if matcher._cache_get("negative-seq") != negative:
+            raise AssertionError("negative cache entry mismatch")
 
         if not cache_path.is_file():
             raise AssertionError("cache was not created in the temporary test directory")

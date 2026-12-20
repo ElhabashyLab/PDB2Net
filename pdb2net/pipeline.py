@@ -61,7 +61,9 @@ from .outputs import (
 from .protein_network import create_protein_network
 from .residue_types import NUCLEIC_ACID_TYPES, count_polymer_lengths
 from .structure_identity import StructureIdentity, identity_from_official_id
+from .taxonomy import configured_taxonomy
 from .uniprot_matcher import (
+    _search_policy_payload,
     _direct_uniprot_accession_for_structure,
     _prepare_blast_sequence,
     classify_molecule_type,
@@ -214,6 +216,8 @@ def process_single_file(
     for chain in processed["atom_data"]:
         # Consume all candidates so invalid metadata cannot hide after a valid atom.
         if sum(1 for _ in contact_positions(chain, occupancy_audit=occupancy_audit)):
+            if chain["chain_id"] in parsed.get("native_taxids", {}):
+                chain["native_taxid"] = parsed["native_taxids"][chain["chain_id"]]
             retained_chains.append(chain)
         else:
             contact_warnings.append({
@@ -624,6 +628,7 @@ def _validate_output_root() -> None:
 
 def _validate_required_reference_files() -> None:
     """Fail early with actionable messages for reference files needed by normal runs."""
+    configured_taxonomy()
     required = {
         "pdb_fasta_path": "pdb_seqres.txt",
         "sifts_tsv_path": "pdb_chain_uniprot.tsv",
@@ -840,6 +845,9 @@ def _annotation_summary(combined_data: List[Dict[str, Any]]) -> Dict[str, Any]:
     by_source: Counter[str] = Counter()
     by_database: Counter[str] = Counter()
     by_confidence: Counter[str] = Counter()
+    decisions: Counter[str] = Counter()
+    with_lineage = 0
+    taxonomy = configured_taxonomy()
     chains_total = 0
     chains_annotated = 0
     embedded_counts: Counter[str] = Counter()
@@ -854,6 +862,10 @@ def _annotation_summary(combined_data: List[Dict[str, Any]]) -> Dict[str, Any]:
 
         for chain in chains:
             chains_total += 1
+            if chain.get("swissprot_decision"):
+                decisions[chain["swissprot_decision"]] += 1
+                if taxonomy and taxonomy.lineage(chain.get("native_taxid")):
+                    with_lineage += 1
             chain_embedded = embedded_annotation_counts([chain])
             if sum(chain_embedded.values()):
                 enriched_chains += 1
@@ -877,6 +889,13 @@ def _annotation_summary(combined_data: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     annotation_cfg = network_annotation_config()
     return {
+        "swissprot": {
+            **_search_policy_payload()["swissprot"],
+            "taxonomy_sha256": taxonomy.generation if taxonomy else None,
+            "decisions": dict(sorted(decisions.items())),
+            "queries_with_native_lineage": with_lineage,
+            "queries_without_native_lineage": sum(decisions.values()) - with_lineage,
+        },
         "chains_total": chains_total,
         "chains_annotated": chains_annotated,
         "chains_unannotated": chains_total - chains_annotated,
@@ -1374,7 +1393,7 @@ def _input_exclusion_warnings(
 
 def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: str | None = None,
                  *, prepared_structures=None, prepared_contact_sources=None,
-                 prepared_provenance=None, prepared_uploads=None) -> RunOutputPaths:
+                 prepared_provenance=None, prepared_uploads=None, native_sources=None) -> RunOutputPaths:
     """Run the full single-process pipeline for a folder or explicit file list."""
     network_config = config["networks"]
     start_time_total = time.time()
@@ -1440,24 +1459,28 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
                                   for key in ("ca_radius", "all_atoms_radius")))
             for payload in payloads:
                 identity = payload["structure_identity"]["canonical_id"]
+                native = (native_sources or {}).get(identity)
                 source = uploads.get(identity)
                 if source is not None:
                     source = str(source)
                     if source not in file_paths or source in replaced_paths:
                         raise InputValidationError("INVALID_STRUCTURE_FACTS", "Prepared upload is outside the input selection.")
                     source_index = file_paths.index(source)
+                    upload_native = {}
                     if source in file_errors or not reusable_upload(
-                        source, payload, config,
+                        source, payload, config, native_sources=upload_native,
                         expected_signature=inventory.file_signatures[source_index],
                         expected_sha256=inventory.file_sha256[source_index],
                     ):
                         continue
+                    native = upload_native[identity]
                     replaced_paths.add(source)
                 else:
                     if not compatible:
                         raise InputValidationError("STRUCTURE_PROFILE_UNSUPPORTED", "Prepared PDB inputs require the stored model policy and radii.")
                     extra_input_count += 1
-                materialized = materialize_facts(payload, use_embedded_sifts=network_annotation_config()["use_embedded_sifts"])
+                materialized = materialize_facts(payload, native_source=native,
+                                                 use_embedded_sifts=network_annotation_config()["use_embedded_sifts"])
                 if source is not None:
                     materialized["file_path"] = source
                 prepared_payloads.append(payload)

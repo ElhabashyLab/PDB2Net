@@ -111,7 +111,7 @@ def test_backend_format_retry_preserves_a_full_alignment(tmp_path, monkeypatch):
         formats.append(format)
         if "qcovs" in format:
             return subprocess.CompletedProcess(command, 1, "", "qcovs unsupported")
-        Path(command[command.index("-out") + 1]).write_text(row(length=40, qcovs=False) + "\n")
+        Path(command[command.index("-out") + 1]).write_text(row(length=40, qcovs=False) + "\t40\n")
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(matcher.SearchProcesses, "run", run)
@@ -159,7 +159,7 @@ def test_search_policy_invalidates_negative_cache_without_invalidating_geometry(
 
     def old_policy():
         value = policy()
-        value["swissprot"]["selection_policy"]["version"] = 3
+        value["swissprot"]["selection_policy"]["version"] = 4
         return value
 
     try:
@@ -167,12 +167,12 @@ def test_search_policy_invalidates_negative_cache_without_invalidating_geometry(
         config_loader.activate_config(cfg)
         old_profile = profile_id()
         key = matcher._seq_cache_key("A" * 40)
-        matcher._cache_put(key, None)
-        assert matcher._cache_get(key) == (True, None)
+        matcher._cache_put(key, matcher._no_hit_outcome())
+        assert matcher._cache_get(key) == matcher._no_hit_outcome()
 
         monkeypatch.setattr(matcher, "_search_policy_payload", policy)
         config_loader.activate_config(cfg)
-        assert matcher._cache_get(key) == (False, None)
+        assert matcher._cache_get(key) is None
         assert profile_id() == old_profile
     finally:
         if matcher._CACHE_CONN is not None:

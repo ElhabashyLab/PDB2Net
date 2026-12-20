@@ -10,7 +10,7 @@ This module:
 
 Notes
 -----
-- All mapping files are loaded once (lazy-loading).
+- Chain lookups are scoped to the requested IDs. Swiss-Prot names are shared per process.
 - The functions mutate the provided `combined_data` structure in place.
 """
 
@@ -34,21 +34,23 @@ pdb_to_sifts_segments: Dict[str, tuple[Dict[str, str], ...]] = {}
 uniprot_dict: Dict[str, str] = {}     # UniProt ID → Protein display name
 
 # --- Path-keyed lazy-loading guards ---
-_sifts_loaded_path: str | None = None
+_sifts_loaded_path: str | tuple[str, tuple[str, ...]] | None = None
 _uniprot_loaded_path: str | None = None
 
 
-def load_sifts_mapping(tsv_path: str) -> None:
-    """Load SIFTS PDB→UniProt chain mapping from a TSV file (once)."""
+def load_sifts_mapping(tsv_path: str, pdb_ids: tuple[str, ...] | None = None) -> None:
+    """Reuse only a complete mapping or the exact same ID selection."""
     global pdb_to_uniprot, pdb_to_sifts_segments, _sifts_loaded_path
-    if _sifts_loaded_path == tsv_path:
+    key = tsv_path if pdb_ids is None else (tsv_path, pdb_ids)
+    if _sifts_loaded_path == tsv_path or _sifts_loaded_path == key:
         return
 
     # The reference loader already owns an immutable-by-convention cached
     # mapping. Reuse it instead of duplicating a potentially large hash table.
-    pdb_to_uniprot = _load_sifts_mapping(tsv_path)
-    pdb_to_sifts_segments = _load_sifts_segments(tsv_path)
-    _sifts_loaded_path = tsv_path
+    args = (tsv_path,) if pdb_ids is None else (tsv_path, pdb_ids)
+    pdb_to_uniprot = _load_sifts_mapping(*args)
+    pdb_to_sifts_segments = _load_sifts_segments(*args)
+    _sifts_loaded_path = key
 
 
 def load_uniprot_fasta(fasta_path: str) -> None:
@@ -222,8 +224,6 @@ def process_molecule_info(
     pdb_fasta_path = str(config.get("pdb_fasta_path") or "")
     sifts_tsv_path = str(config.get("sifts_tsv_path") or "")
     uniprot_fasta_path = str(config.get("uniprot_fasta_path") or "")
-    load_sifts_mapping(sifts_tsv_path)
-    load_uniprot_fasta(uniprot_fasta_path)
 
     requested: set[str] = set()
     for structure in combined_data:
@@ -232,8 +232,10 @@ def process_molecule_info(
         if isinstance(identity, dict):
             for field in ("canonical_id", "legacy_id"):
                 if identity.get(field):
-                    requested.add(str(identity[field]).lower())
+                    requested.add(str(identity[field]).strip().lower())
     requested_pdb_ids = tuple(sorted(requested))
+    load_sifts_mapping(sifts_tsv_path, requested_pdb_ids)
+    load_uniprot_fasta(uniprot_fasta_path)
     pdb_fasta = (
         pdb_fasta_headers
         if pdb_fasta_headers is not None

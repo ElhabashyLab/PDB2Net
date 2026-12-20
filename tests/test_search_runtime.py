@@ -219,7 +219,7 @@ def test_timeout_aborts_annotation_without_cache_or_diamond(monkeypatch):
         raise matcher.SequenceSearchError("BLASTP exceeded the configured time limit of 1 seconds")
     def forbidden(*args, **kwargs):
         raise AssertionError("A timeout must not be cached or forwarded to DIAMOND")
-    monkeypatch.setattr(matcher, "_cache_get", lambda key: (False, None))
+    monkeypatch.setattr(matcher, "_cache_get", lambda key: None)
     monkeypatch.setattr(matcher, "_cache_put", forbidden)
     monkeypatch.setattr(matcher, "_run_blastp_swissprot_batch", fail)
     monkeypatch.setattr(matcher, "_run_diamond_uniref90_batch", forbidden)

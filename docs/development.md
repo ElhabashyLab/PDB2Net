@@ -68,6 +68,13 @@ and three frozen mini-reference files in `tests/fixtures/core_reference/`:
 .venv/bin/python -m pytest -q -ra
 ```
 
+To compare with an existing frozen confirmation benchmark, run
+`.venv/bin/python -m scripts.verify_lineage /path/to/benchmark`. It reads the
+stage 3 taxonomy and stage 4 cohort, checks the dataset and raw-hit hashes,
+and compares all decisions in both source scenarios, including abstentions.
+It uses the frozen scoring labels only after selection. This is a replay of
+existing evidence. It does not launch BLASTP, download data or change the benchmark.
+
 CI also installs the built wheel and its runtime dependencies into a separate
 environment without the Cytoscape extra. From outside the checkout,
 `scripts/check_installed_pipeline.py` exercises the installed console command

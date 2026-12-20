@@ -7,7 +7,7 @@ annotation, contact selection and the normal network/CSV exporters.
 
 ## Preparation
 
-`prepare_structure(source, profile=None, contact_sink=None)` parses one official
+`prepare_structure(source, profile=None, contact_sink=None, *, native_source_sink=None)` parses one official
 PDB structure. It returns facts schema 1 and optionally sends each atom-contact
 row to a caller-provided callback. No external annotation references or search
 database are required. A callback failure aborts preparation; the caller must
@@ -70,10 +70,37 @@ and A-site lexical order. `validate_contacts` checks strict ordering, endpoint
 identity, finite in-range distances and agreement with every candidate count
 without accumulating all contacts. Iterators must be consumed completely.
 
+## Native organism metadata
+
+Pass a callable as `native_source_sink` to receive one independent dictionary
+after successful preparation. It contains `version` (1), canonical `pdb_id`,
+expanded `source_sha256` and `taxids` keyed by retained author chain. The
+adapter stores and verifies this record separately. Neither the facts schema
+nor the geometry profile includes the record or a taxonomy snapshot.
+
+For an existing revision, call
+`pdb2net.native_sources.prepare_native_sources(expanded_bytes, facts)` offline.
+Core checks the source size and SHA-256 and extracts only metadata. This
+requires the original uncompressed contents, with no contact calculation.
+The input can come from a differently compressed copy of those contents.
+
+Both analysis functions accept `native_sources`, a mapping from canonical PDB ID
+to record. Core checks the version, identity, source hash, chain membership
+and TaxID types. A missing record gives no native evidence. Exact upload
+reuse still obtains native metadata from the verified upload bytes.
+Runtime prepared analysis reads only what the caller supplies.
+
+mmCIF uses the entity's gene source, natural source and synthetic-source
+TaxID fields linked by `_entity_poly.pdbx_strand_id`. Legacy PDB joins
+`COMPND.CHAIN` and `SOURCE.ORGANISM_TAXID` through `MOL_ID`, respecting
+continuations and synthetic flags. Expression hosts are excluded. Only an
+unambiguous source is retained. The [selection rules](runtime-reference-decisions.md)
+explain how the separate taxonomy snapshot is applied.
+
 ## Analysis
 
 `analyze_prepared(structures, config, output_paths=None, contact_sources=None,
-provenance=None, *, web_output_dir=None)` takes facts dictionaries and a complete
+provenance=None, *, native_sources=None, web_output_dir=None)` takes facts dictionaries and a complete
 configuration snapshot. Run it in a dedicated process with one immutable
 reference generation, just as for the ordinary CLI. It validates facts before
 materializing mutable annotation records; supplied facts are not modified.
@@ -124,7 +151,7 @@ publication are separate acceptance scopes.
 ## Mixed uploaded and prepared inputs
 
 `analyze_mixed(input_directory, structures, config, contact_sources=None,
-provenance=None, *, upload_sources=None, web_output_dir=None)` runs the ordinary
+provenance=None, *, upload_sources=None, native_sources=None, web_output_dir=None)` runs the ordinary
 bounded raw-file pipeline with supplied prepared facts. `upload_sources` maps
 canonical PDB IDs to selected files in the input directory; other prepared facts
 represent explicit additional inputs. All inputs enter one final network export

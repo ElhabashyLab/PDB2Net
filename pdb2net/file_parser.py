@@ -17,6 +17,7 @@ import gemmi
 from .atom_metadata import occupancy_overrides
 from .config_loader import config
 from .input_contract import InputValidationError
+from .native_sources import mmcif_native_taxids, pdb_native_taxids
 from .network_annotations import extract_embedded_annotations
 from .reference_data import load_valid_pdb_ids as _load_valid_pdb_ids
 from .structure_identity import (
@@ -682,6 +683,7 @@ def parse_structure_input(
         "structure_identity": identity.as_dict(),
         "identity_warnings": warnings,
         "identity_claims": claims,
+        "native_taxids": mmcif_native_taxids(block) if block is not None else pdb_native_taxids(text),
         "embedded_annotations": embedded,
         "input_format": input_format,
         "input_kind": "nextgen_enriched_mmcif" if embedded.get("is_enriched") else input_format,

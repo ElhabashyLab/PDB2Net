@@ -2,7 +2,7 @@
 
 ## One immutable reference generation per process
 
-SIFTS, PDB FASTA, UniProt FASTA and search databases form a coherent reference
+SIFTS, PDB FASTA, UniProt FASTA, the optional taxonomy snapshot and search databases form a coherent reference
 generation. They must not be replaced or redirected during a Core process.
 Loaders retain path-keyed reference mappings in memory; `activate_config` and a
 new `reference_manifest_id` do not promise to reload those mappings.
@@ -18,11 +18,70 @@ are separate layers. Search signatures distinguish relevant database/policy
 changes; geometry profiles distinguish structure rules independently of reference generations.
 Deleting a search cache does not refresh a process's reference mappings.
 
-Swiss-Prot selection policy version 4 prefers lower E-values when reducing
-equal-bitscore HSPs for the same accession, consistently with the subsequent
-between-accession ranking. The signature change excludes old positive and
-negative search-cache entries. It does not change prepared geometry. The default
-`max_hsps: 1` limits exposure to the earlier multi-HSP ranking error.
+## Reference lookup during annotation
+
+The normal annotation path collects the display, canonical and legacy PDB
+identifiers in each batch before loading its SIFTS segments. Every segment
+for a requested structure is retained, including multiple accessions and
+case-sensitive author chains. The default SIFTS readers still accept calls
+without a selection and return the complete reference. The SIFTS and PDB
+header caches retain up to four selections each per process. When another
+batch needs different IDs, Core indexes the relevant line offsets in memory
+once per immutable reference file. It keeps file order and all header rows.
+Quoted TSVs and legacy carriage-return files use the ordinary streaming reader.
+Single-batch jobs need no index. No files are created in the reference directory.
+
+Swiss-Prot display names come from FASTA titles. The reader keeps the same
+identifier and description conventions without building sequence records.
+BLASTP continues to use its complete database. These runtime optimizations
+do not change the search policy, reference manifest or prepared geometry.
+
+## Swiss-Prot selection and native lineage
+
+Swiss-Prot policy 5 (`lineage_resolve`) applies to unresolved eligible chains.
+Earlier SIFTS mappings, including ambiguous ones, retain their precedence.
+The BLASTP query, search limits, coverage, E-value, identity, score and ranking
+rules are unchanged. Both output formats require explicit `nident`. A malformed
+alignment is a search error. An empty successful search is an abstention.
+
+1. For a sequence containing only the 20 standard amino acids and optionally U,
+   collect every HSP covering the complete observed query with `nident` equal
+   to its length. This permits unobserved residues in the subject.
+2. If any such HSP exists, remove candidates with a known incompatible lineage.
+   Require exactly one distinct remaining accession, then apply the original
+   quality checks to its full matches. A low-scoring full rival still counts.
+   Failure here ends Swiss-Prot selection for this chain.
+3. Otherwise run the original ranking, including the tie rules. Require at least
+   95% `nident / (qend - qstart + 1)` on the selected accession's best HSP.
+   This measures identity across observed query positions. BLAST `pident`
+   includes alignment gaps and can differ. Reject an incompatible choice
+   without substituting a runner-up. The default `max_hsps` is 1.
+
+Set `taxonomy_path` or `PDB2NET_TAXONOMY` to an immutable directory containing
+both files from one NCBI Taxonomy snapshot. `parents.npy` is a one-dimensional
+integer array indexed by TaxID, with the parent ID as value, zero for absent
+nodes and 1 for the root. `merged.json` maps old TaxID strings to integer IDs.
+These correspond to the first two fields of `nodes.dmp` and `merged.dmp`.
+The generation digest is SHA-256 over the concatenated binary SHA-256 digests
+of those files, parents first. An invalid configured snapshot fails analysis.
+
+Compare the native author-chain TaxID to the hit's UniProt `OX` value after
+resolving merged IDs. Equal IDs and ancestor/descendant pairs are compatible.
+Unknown, ambiguous, root and synthetic-construct lineages give no evidence.
+With no configured snapshot or usable source, the same competition and
+identity tests run without a lineage veto. Sequence identity alone cannot
+guarantee the correct accession, especially for fragments, truncated search
+results and conflicting records. The confidence label is uncalibrated.
+Optional DIAMOND stays disabled by default and has its own annotation rules.
+
+Within a batch, BLASTP searches each distinct uncached sequence once. Each
+native lineage context gets a separate decision. SQLite stores this decision
+and its reason under the sequence, normalized native TaxID (or missing),
+reference and search-policy signatures, and taxonomy digest. Version 5 excludes
+old positive and negative entries. Geometry is unchanged. The run summary
+under `annotations.swissprot` includes the policy, effective search settings,
+taxonomy digest or null, counts of queried chains with and without usable native
+lineage, and decision counts, including cached decisions.
 
 ## Optional search timeout
 

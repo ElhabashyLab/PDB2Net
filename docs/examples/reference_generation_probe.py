@@ -46,8 +46,8 @@ def main():
         header_before = reference_data.load_pdb_fasta_headers(str(fasta), ("1abc",))["1abc_A"]["info"]
         signature_before = uniprot_matcher._db_signature()
         uniprot_matcher._CACHE_ENABLED = True
-        uniprot_matcher._cache_put("probe-key", None)
-        assert uniprot_matcher._cache_get("probe-key")[0]
+        uniprot_matcher._cache_put("probe-key", uniprot_matcher._no_hit_outcome())
+        assert uniprot_matcher._cache_get("probe-key") == uniprot_matcher._no_hit_outcome()
 
         sifts.write_text("1abc\tA\tQ99999\n")
         names.write_text(">sp|P12345|FIRST Name replaced\nAAA\n>sp|Q99999|SECOND Name new\nAAA\n")
@@ -59,7 +59,7 @@ def main():
         assert reference_data.load_pdb_fasta_headers(str(fasta), ("1abc",))["1abc_A"]["info"] == header_before
         assert reference_data.load_uniprot_names(str(names))["P12345"] == "Name old"
         assert uniprot_matcher._db_signature() != signature_before
-        assert not uniprot_matcher._cache_get("probe-key")[0]
+        assert uniprot_matcher._cache_get("probe-key") is None
 
         config_file = root/'config.json'
         config_file.write_text(json.dumps(cfg))

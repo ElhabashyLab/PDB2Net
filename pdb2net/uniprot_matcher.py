@@ -26,7 +26,9 @@ Key behaviors
     - % identity
     - bitscore
     - e-value
-- Ambiguity handling (softened, but guarded):
+- Full observed matches compete before quality filtering, with a native lineage veto.
+- Without a full match, require 95% observed identity and no known conflict.
+- Baseline ranking within those rules:
     - Dynamic bitscore margin based on best hit strength (floor/cap)
     - Small relaxations when best is reviewed (sp) or clearly better in qcov/pident
     - Escape hatch: accept "perfect ties" for qlen >= 80 when every contender is near-perfect
@@ -40,6 +42,7 @@ Debugging
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import subprocess
@@ -49,14 +52,15 @@ import uuid
 import hashlib
 import json
 import sqlite3
-from datetime import datetime
+from datetime import UTC, datetime
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Tuple
 
 from Bio.Data import IUPACData
 from .config_loader import config, config_revision, validate_sequence_search_timeout
+from .taxonomy import Taxonomy, configured_taxonomy
 from .search_process import SearchAborted, SearchProcesses
 from .residue_types import (
     AMINO_ACIDS,
@@ -179,7 +183,7 @@ def _diag_print_summary() -> None:
         print("")
 
 
-# --- Persistent sequence-search cache (sequence → selected BlastHit / NO_HIT) ---
+# --- Persistent sequence-search cache (sequence + native lineage → decision) ---
 #
 # This cache is used to avoid re-running BLAST for identical sequences across:
 #   - multiple chains within one batch/run (dedupe is handled separately), and
@@ -187,7 +191,8 @@ def _diag_print_summary() -> None:
 #
 # The cache is keyed by:
 #   (db_signature, seq_key)
-# where seq_key is sha1(sequence) + ":" + len(sequence).
+# The key adds a normalized native TaxID when available. The database
+# signature covers the selection policy and immutable taxonomy generation.
 #
 # Cache can be disabled via: PDB2NET_BLAST_CACHE=0
 _CACHE_ENABLED: bool = str(os.environ.get("PDB2NET_BLAST_CACHE", "1")).strip().lower() not in {"0", "false", "no", "off"}
@@ -217,7 +222,10 @@ def _search_policy_payload() -> Dict[str, Any]:
                 "long": _blast_search_parameters(200)[:4],
             },
             "selection_policy": {
-                "version": 4,
+                "version": 5,
+                "id": "lineage_resolve",
+                "observed_identity_min": 0.95,
+                "observed_identity_denominator": "qend-qstart+1",
                 "dynamic_margin_fraction": 0.05,
                 "dynamic_margin_floor": 4.0,
                 "dynamic_margin_cap": 10.0,
@@ -289,7 +297,9 @@ def _db_signature() -> str:
                 )
     except Exception:
         pass
+    taxonomy = configured_taxonomy()
     swissprot_payload = {
+        "taxonomy_sha256": taxonomy.generation if taxonomy else None,
         "blast_db_path": os.path.abspath(_blast_db_path()),
         "components": sorted(blast_components),
         "fasta": fasta_signature,
@@ -360,6 +370,7 @@ def _cache_init() -> None:
                 "matched_id TEXT, "
                 "representative_accession TEXT, "
                 "confidence TEXT, "
+                "swissprot_decision TEXT, "
                 "updated_at TEXT, "
                 "PRIMARY KEY (db_sig, seq_key)"
                 ")"
@@ -370,6 +381,7 @@ def _cache_init() -> None:
                 "ALTER TABLE blast_cache ADD COLUMN matched_id TEXT",
                 "ALTER TABLE blast_cache ADD COLUMN representative_accession TEXT",
                 "ALTER TABLE blast_cache ADD COLUMN confidence TEXT",
+                "ALTER TABLE blast_cache ADD COLUMN swissprot_decision TEXT",
             ]:
                 try:
                     conn.execute(ddl)
@@ -387,35 +399,35 @@ def _cache_init() -> None:
             _diag_inc("blast_cache_error")
 
 
-def _cache_get(seq_key: str) -> Tuple[bool, Optional["BlastHit"]]:
-    """Return (is_cached, BlastHit|None). is_cached=True includes negative cache (NO_HIT)."""
+def _cache_get(seq_key: str) -> _SearchOutcome | None:
+    """Return a completed contextual decision, or None for a cache miss."""
     if not _CACHE_ENABLED:
-        return (False, None)
+        return None
     try:
         _cache_init()
         if _CACHE_CONN is None or _CACHE_DB_SIG is None:
-            return (False, None)
+            return None
 
         with _CACHE_LOCK:
             if _CACHE_CONN is None or _CACHE_DB_SIG is None:
-                return (False, None)
+                return None
             row = _CACHE_CONN.execute(
                 "SELECT has_hit, accession, reviewed, bitscore, evalue, qcov, pident, title, "
-                "source, database_name, matched_id, representative_accession, confidence "
+                "source, database_name, matched_id, representative_accession, confidence, swissprot_decision "
                 "FROM blast_cache WHERE db_sig=? AND seq_key=?",
                 (_CACHE_DB_SIG, seq_key),
             ).fetchone()
 
         if row is None:
-            return (False, None)
+            return None
 
-        has_hit = int(row[0])
-        if has_hit != 1:
-            return (True, None)
+        reason = str(row[13] or "")
+        if int(row[0]) != 1:
+            return _SearchOutcome("no_hit", reason=reason)
 
-        return (
-            True,
-            BlastHit(
+        return _SearchOutcome(
+            "hit", reason=reason,
+            hit=BlastHit(
                 accession=str(row[1] or ""),
                 reviewed=bool(int(row[2] or 0)),
                 bitscore=float(row[3] or 0.0),
@@ -432,34 +444,36 @@ def _cache_get(seq_key: str) -> Tuple[bool, Optional["BlastHit"]]:
         )
     except Exception:
         _diag_inc("blast_cache_error")
-        return (False, None)
+        return None
 
 
-def _cache_put(seq_key: str, hit: Optional["BlastHit"]) -> None:
+def _cache_put(seq_key: str, outcome: _SearchOutcome) -> None:
     """Store a BLAST result (including NO_HIT) in the persistent cache."""
-    if not _CACHE_ENABLED:
+    if not _CACHE_ENABLED or outcome.is_error:
         return
+    hit = outcome.hit
     try:
         _cache_init()
         if _CACHE_CONN is None or _CACHE_DB_SIG is None:
             return
 
-        now = datetime.utcnow().isoformat(timespec="seconds") + "Z"
+        now = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
         with _CACHE_LOCK:
             if _CACHE_CONN is None or _CACHE_DB_SIG is None:
                 return
             if hit is None:
                 _CACHE_CONN.execute(
-                    "INSERT OR REPLACE INTO blast_cache (db_sig, seq_key, has_hit, updated_at) VALUES (?,?,0,?)",
-                    (_CACHE_DB_SIG, seq_key, now),
+                    "INSERT OR REPLACE INTO blast_cache (db_sig, seq_key, has_hit, swissprot_decision, updated_at) "
+                    "VALUES (?,?,0,?,?)",
+                    (_CACHE_DB_SIG, seq_key, outcome.reason, now),
                 )
             else:
                 _CACHE_CONN.execute(
                     "INSERT OR REPLACE INTO blast_cache "
                     "(db_sig, seq_key, has_hit, accession, reviewed, bitscore, evalue, qcov, pident, title, "
-                    "source, database_name, matched_id, representative_accession, confidence, updated_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "source, database_name, matched_id, representative_accession, confidence, swissprot_decision, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         _CACHE_DB_SIG,
                         seq_key,
@@ -476,6 +490,7 @@ def _cache_put(seq_key: str, hit: Optional["BlastHit"]) -> None:
                         hit.matched_id or hit.accession,
                         hit.representative_accession or hit.accession,
                         hit.confidence,
+                        outcome.reason,
                         now,
                     ),
                 )
@@ -513,6 +528,7 @@ class _SearchOutcome:
     status: str
     hit: Optional[BlastHit] = None
     error: str = ""
+    reason: str = ""
 
     @property
     def is_error(self) -> bool:
@@ -936,7 +952,6 @@ def _select_blastp_swissprot_hit(
             )
         return None
 
-    _diag_inc("accepted")
     return BlastHit(
         accession=best_acc,
         reviewed=bool(best_reviewed),
@@ -953,13 +968,85 @@ def _select_blastp_swissprot_hit(
     )
 
 
+@dataclass(frozen=True)
+class _Alignment:
+    row: str
+    accession: str
+    taxid: int | None
+    nident: int
+    span: int
+    rank: tuple[float, float, float, float]
+
+
+def _hit_taxid(title: str) -> int | None:
+    match = re.search(r"(?:^|\s)OX=(\d+)(?:\s|$)", title)
+    return int(match[1]) if match else None
+
+
+def _parse_alignments(sequence: str, rows: list[str], *, use_qcovs: bool) -> list[_Alignment]:
+    """Keep all raw rivals. Rounded pident cannot reconstruct exact match counts."""
+    alignments = []
+    offset = 8 if use_qcovs else 7
+    for row in rows:
+        cols = row.rstrip("\n").split("\t")
+        if len(cols) < offset + 4:
+            raise ValueError("Incomplete BLASTP output (nident required)")
+        start, end, qlen = map(int, cols[4:7])
+        nident = int(cols[offset + 3])
+        span = end - start + 1
+        if qlen != len(sequence) or not 1 <= start <= end <= qlen or not 0 <= nident <= span:
+            raise ValueError("Inconsistent BLASTP query span or nident")
+        coverage = float(cols[7]) / 100 if use_qcovs else span / qlen
+        rank = (float(cols[offset + 1]), -float(cols[offset]), coverage, float(cols[2]))
+        if (not all(math.isfinite(value) for value in rank) or not 0 <= coverage <= 1
+                or not 0 <= rank[3] <= 100 or rank[1] > 0):
+            raise ValueError("Invalid BLASTP score or coverage")
+        alignments.append(_Alignment(row, _extract_dbtag_and_accession(cols[1])[1],
+                                     _hit_taxid(cols[offset + 2]), nident, span, rank))
+    return alignments
+
+
+def _lineage_resolve(sequence: str, alignments: list[_Alignment], *, source_taxid: int | None,
+                     taxonomy: Taxonomy | None, use_qcovs: bool = True,
+                     label: str = "", debug: bool = False) -> _SearchOutcome:
+    """Apply the frozen policy independently to one native source context."""
+    full = []
+    if set(sequence) <= set("ACDEFGHIKLMNPQRSTVWYU"):
+        full = [a for a in alignments if a.nident == len(sequence)]
+    candidates = alignments
+    if full:
+        candidates = [a for a in full if not taxonomy or not taxonomy.incompatible(source_taxid, a.taxid)]
+        if not candidates:
+            return _SearchOutcome("no_hit", reason="no_full_observed_match_no_fallback")
+        if len({a.accession for a in candidates}) > 1:
+            return _SearchOutcome("no_hit", reason="multiple_full_observed_matches")
+    hit = _select_blastp_swissprot_hit(
+        sequence, [a.row for a in candidates], use_qcovs=use_qcovs, label=label, debug=debug,
+    )
+    if hit is None:
+        reason = "original_quality_rejection" if full else "baseline_abstention"
+        return _SearchOutcome("no_hit", reason=reason)
+    if full:
+        return _SearchOutcome("hit", hit, reason="unique_full_observed_match")
+    # A stronger raw HSP of this accession may have failed coverage or quality.
+    # Preserve the first equal-ranked row, just as in the original selector.
+    selected_rank = (hit.bitscore, -hit.evalue, hit.qcov, hit.pident)
+    chosen = next(a for a in candidates if a.accession == hit.accession and a.rank == selected_rank)
+    if chosen.nident / chosen.span < 0.95:
+        return _SearchOutcome("no_hit", reason="observed_identity_below95")
+    if taxonomy and taxonomy.incompatible(source_taxid, _hit_taxid(hit.title)):
+        return _SearchOutcome("no_hit", reason="incompatible_native_lineage")
+    return _SearchOutcome("hit", hit, reason="observed_identity95")
+
+
 def _run_blastp_swissprot_batch(
     queries: List[Tuple[str, str, str]],
     *,
     max_workers: int = 1,
     debug: bool = False,
+    source_taxids: dict[str, int] | None = None,
 ) -> Dict[str, _SearchOutcome]:
-    """Run bounded Swiss-Prot Multi-FASTA chunks grouped by BLAST task."""
+    """Search each sequence once per batch, then resolve each source separately."""
     results = {
         key: _error_outcome("Swiss-Prot search was not executed")
         for key, _sequence, _label in queries
@@ -971,10 +1058,15 @@ def _run_blastp_swissprot_batch(
     blast_cfg = config.get("blast", {}) if isinstance(config.get("blast"), dict) else {}
     max_sequences = _positive_int_config(blast_cfg.get("batch_max_sequences"), 5000)
     max_fasta_bytes = _positive_int_config(blast_cfg.get("batch_max_fasta_bytes"), 50 * 1024 * 1024)
+    taxonomy = configured_taxonomy()
+    contexts: dict[str, list[tuple[str, str]]] = {}
     groups: Dict[Tuple[float, int, Optional[str]], List[Tuple[str, str, str]]] = {}
     for query in queries:
-        _qcov, _pident, _bitscore, max_targets, task = _blast_search_parameters(len(query[1]))[1:]
-        max_evalue = _blast_search_parameters(len(query[1]))[0]
+        key, sequence, label = query
+        contexts.setdefault(sequence, []).append((key, label))
+        if len(contexts[sequence]) > 1:
+            continue
+        max_evalue, _, _, _, max_targets, task = _blast_search_parameters(len(sequence))
         groups.setdefault((max_evalue, max_targets, task), []).append(query)
 
     jobs: List[Tuple[float, int, Optional[str], List[Tuple[str, str, str]]]] = []
@@ -993,7 +1085,7 @@ def _run_blastp_swissprot_batch(
         max_evalue, max_targets, task, chunk = job
         chunk_results = {
             key: _error_outcome("Swiss-Prot batch did not complete")
-            for key, _sequence, _label in chunk
+            for _, sequence, _ in chunk for key, _ in contexts[sequence]
         }
         unique_id = str(uuid.uuid4())[:8]
         prefix = f"[BLASTDBG][batch {unique_id}]"
@@ -1010,8 +1102,8 @@ def _run_blastp_swissprot_batch(
                         handle.write(f">{query_id}\n{sequence}\n")
 
                 db_prefix = os.path.join(_blast_db_path(), "uniprot_db")
-                outfmt_qcovs = "6 qseqid sseqid pident length qstart qend qlen qcovs evalue bitscore stitle"
-                outfmt_span = "6 qseqid sseqid pident length qstart qend qlen evalue bitscore stitle"
+                outfmt_qcovs = "6 qseqid sseqid pident length qstart qend qlen qcovs evalue bitscore stitle nident"
+                outfmt_span = "6 qseqid sseqid pident length qstart qend qlen evalue bitscore stitle nident"
 
                 def run_process(outfmt: str) -> subprocess.CompletedProcess[str]:
                     command = [
@@ -1057,17 +1149,17 @@ def _run_blastp_swissprot_batch(
                 with open(output_file, "r", encoding="utf-8") as handle:
                     for line in handle:
                         query_id = line.split("\t", 1)[0]
-                        if query_id in rows_by_query:
-                            rows_by_query[query_id].append(line)
-                for query_id, (key, sequence, label) in query_ids.items():
-                    hit = _select_blastp_swissprot_hit(
-                        sequence,
-                        rows_by_query[query_id],
-                        use_qcovs=use_qcovs,
-                        label=label,
-                        debug=debug,
-                    )
-                    chunk_results[key] = _hit_outcome(hit) if hit is not None else _no_hit_outcome()
+                        if query_id not in rows_by_query:
+                            raise ValueError("Unexpected BLASTP query identifier")
+                        rows_by_query[query_id].append(line)
+                for query_id, (_, sequence, _) in query_ids.items():
+                    alignments = _parse_alignments(sequence, rows_by_query[query_id], use_qcovs=use_qcovs)
+                    for key, label in contexts[sequence]:
+                        chunk_results[key] = _lineage_resolve(
+                            sequence, alignments, source_taxid=(source_taxids or {}).get(key),
+                            taxonomy=taxonomy, use_qcovs=use_qcovs, label=label, debug=debug,
+                        )
+                        _diag_inc("accepted" if chunk_results[key].hit else chunk_results[key].reason)
         except SearchAborted:
             raise
         except Exception as exc:
@@ -1485,10 +1577,14 @@ def parallel_blast_search(parsed_data: List[Dict[str, Any]], max_workers: int = 
 
     na_types = NUCLEIC_ACID_TYPES
 
-    # Dedupe by sequence: seq_key -> { "qlen": int, "seq": str, "targets": [(chain_dict, label), ...] }
+    # Final decisions depend on both sequence and native lineage.
+    taxonomy = configured_taxonomy()
+    source_taxids: dict[str, int] = {}
     seq_groups: Dict[str, Dict[str, Any]] = {}
 
-    def _apply_result(chain: Dict[str, Any], label: str, hit: Optional[BlastHit]) -> None:
+    def _apply_result(chain: Dict[str, Any], label: str, outcome: _SearchOutcome) -> None:
+        chain["swissprot_decision"] = outcome.reason or outcome.status
+        hit = outcome.hit
         if hit:
             chain["annotation_source"] = hit.source
             chain["matched_database"] = hit.database
@@ -1604,6 +1700,10 @@ def parallel_blast_search(parsed_data: List[Dict[str, Any]], max_workers: int = 
             _diag_inc("pre_candidates_for_blast")
 
             seq_key = _seq_cache_key(sequence)
+            lineage = taxonomy.lineage(chain.get("native_taxid")) if taxonomy else ()
+            if lineage:
+                seq_key += f":taxid={lineage[0]}"
+                source_taxids[seq_key] = lineage[0]
             entry = seq_groups.get(seq_key)
             if entry is None:
                 seq_groups[seq_key] = {"qlen": len(sequence), "seq": sequence, "targets": [(chain, label)]}
@@ -1612,7 +1712,7 @@ def parallel_blast_search(parsed_data: List[Dict[str, Any]], max_workers: int = 
 
     # Diagnostics: how much we saved by in-run dedupe
     if seq_groups:
-        unique_sequences = len(seq_groups)
+        unique_sequences = len({entry["seq"] for entry in seq_groups.values()})
         candidate_chains = sum(len(e["targets"]) for e in seq_groups.values())
         saved_calls = candidate_chains - unique_sequences
         _diag_inc("pre_dedup_unique_sequences", unique_sequences)
@@ -1620,22 +1720,17 @@ def parallel_blast_search(parsed_data: List[Dict[str, Any]], max_workers: int = 
             _diag_inc("pre_dedup_saved_blast_calls", saved_calls)
 
     # Split into cached vs. needs BLAST (persistent cache across runs/batches)
-    cached_entries: List[Tuple[Optional[BlastHit], List[Tuple[Dict[str, Any], str]]]] = []
     to_blast: List[Tuple[int, str, str, List[Tuple[Dict[str, Any], str]]]] = []  # (qlen, seq_key, seq, targets)
 
     for seq_key, entry in seq_groups.items():
-        is_cached, cached_hit = _cache_get(seq_key)
-        if is_cached:
+        cached = _cache_get(seq_key)
+        if cached is not None:
             _diag_inc("blast_cache_hit")
-            cached_entries.append((cached_hit, entry["targets"]))
+            for chain, label in entry["targets"]:
+                _apply_result(chain, label, cached)
         else:
             _diag_inc("blast_cache_miss")
             to_blast.append((int(entry["qlen"]), seq_key, str(entry["seq"]), entry["targets"]))
-
-    # Apply cached results immediately (hit or NO_HIT)
-    for cached_hit, targets in cached_entries:
-        for chain, label in targets:
-            _apply_result(chain, label, cached_hit)
 
     # Keep the old behavior of sorting by query length for larger workloads
     if len(to_blast) > 40:
@@ -1652,34 +1747,26 @@ def parallel_blast_search(parsed_data: List[Dict[str, Any]], max_workers: int = 
         key: _coerce_search_outcome(value)
         for key, value in _run_blastp_swissprot_batch(
             swissprot_queries,
+            source_taxids=source_taxids,
             max_workers=max_workers,
             debug=debug,
         ).items()
     }
 
-    diamond_queries: List[Tuple[str, str, str]] = []
     if diamond_uniref90_enabled():
-        for _qlen, seq_key, seq, targets in to_blast:
-            swissprot_outcome = search_results.get(
-                seq_key,
-                _error_outcome("Swiss-Prot batch omitted the query result"),
-            )
-            if swissprot_outcome.status != "no_hit":
-                continue
-            label0 = targets[0][1] if targets else ""
-            label_call = f"{label0} (+{len(targets) - 1} dup)" if len(targets) > 1 else label0
-            diamond_queries.append((seq_key, seq, label_call))
-
+        misses: dict[str, list[str]] = {}
+        diamond_queries = []
+        for key, seq, label in swissprot_queries:
+            if key in search_results and search_results[key].status == "no_hit":
+                if seq not in misses:
+                    diamond_queries.append((key, seq, label))
+                misses.setdefault(seq, []).append(key)
         if diamond_queries:
-            search_results.update(
-                {
-                    key: _coerce_search_outcome(value)
-                    for key, value in _run_diamond_uniref90_batch(
-                        diamond_queries,
-                        debug=debug,
-                    ).items()
-                }
-            )
+            diamond = _run_diamond_uniref90_batch(diamond_queries, debug=debug)
+            for key, seq, _ in diamond_queries:
+                result = _coerce_search_outcome(diamond.get(key, _error_outcome("DIAMOND batch omitted a result")))
+                for context in misses[seq]:
+                    search_results[context] = replace(result, reason=search_results[context].reason)
 
     search_errors: List[str] = []
     for _qlen, seq_key, _seq, targets in to_blast:
@@ -1687,21 +1774,20 @@ def parallel_blast_search(parsed_data: List[Dict[str, Any]], max_workers: int = 
             seq_key,
             _error_outcome("Sequence-search batch omitted the query result"),
         )
-        hit = outcome.hit
         if outcome.is_error:
             _diag_inc("search_error")
             search_errors.append(f"{seq_key[:12]}: {outcome.error}")
             if debug:
                 print(f"[BLASTRES][{targets[0][1] if targets else seq_key}] SEARCH_ERROR: {outcome.error}")
         else:
-            _cache_put(seq_key, hit)
+            _cache_put(seq_key, outcome)
 
         for chain, label in targets:
-            _apply_result(chain, label, hit)
+            _apply_result(chain, label, outcome)
 
     if search_errors:
         raise SequenceSearchError(
-            f"Sequence search failed for {len(search_errors)} unique query sequence(s); "
+            f"Sequence search failed for {len(search_errors)} unique query context(s); "
             f"first error: {search_errors[0]}"
         )
 

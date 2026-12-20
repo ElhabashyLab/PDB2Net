@@ -13,6 +13,7 @@ from .detailed_results_exporter import DetailedInteractionBudget, export_detaile
 from .distances import chain_pairs, select_interaction
 from .file_parser import input_file_signature, read_validated_structure_bytes
 from .input_contract import InputValidationError
+from .native_sources import native_source_record, prepare_native_sources
 from .network_annotations import network_annotation_config
 from .outputs import (
     collect_generated_outputs, collect_web_outputs, create_run_output_paths,
@@ -28,7 +29,7 @@ from .structure_facts import (
 from .uniprot_matcher import classify_molecule_type, extract_sequence_from_parsed_data
 
 
-def reusable_upload(source, facts, config, *, expected_signature=None, expected_sha256=None):
+def reusable_upload(source, facts, config, *, expected_signature=None, expected_sha256=None, native_sources=None):
     """Conservatively match a raw upload without changing filename semantics.
 
     A content match alone is insufficient: filenames can supply identity and
@@ -63,12 +64,15 @@ def reusable_upload(source, facts, config, *, expected_signature=None, expected_
         source, expected_signature=expected_signature or signature, expected_sha256=expected_sha256,
         maximum_expanded_bytes=limits.get("max_single_input_expanded_bytes"),
     )
-    return (expanded == facts["source_expanded_bytes"]
-            and hashlib.sha256(payload).hexdigest() == facts["source_sha256"])
+    if expanded != facts["source_expanded_bytes"] or hashlib.sha256(payload).hexdigest() != facts["source_sha256"]:
+        return False
+    if native_sources is not None:
+        native_sources[identity.canonical_id] = prepare_native_sources(payload, facts)
+    return True
 
 
 def analyze_mixed(input_directory, structures, config, contact_sources=None,
-                  provenance=None, *, upload_sources=None, web_output_dir=None):
+                  provenance=None, *, upload_sources=None, native_sources=None, web_output_dir=None):
     """Analyze raw uploads and supplied prepared facts in one ordinary run.
 
     ``upload_sources`` maps prepared canonical IDs to files in input_directory.
@@ -80,7 +84,7 @@ def analyze_mixed(input_directory, structures, config, contact_sources=None,
     return pipeline.run_pipeline(
         str(input_directory), web_output_dir,
         prepared_structures=structures, prepared_contact_sources=contact_sources,
-        prepared_provenance=provenance, prepared_uploads=upload_sources,
+        prepared_provenance=provenance, prepared_uploads=upload_sources, native_sources=native_sources,
     )
 
 
@@ -110,7 +114,7 @@ def _analyze_prepared_batch(payloads, materialized, output_paths, contact_source
     return interactions
 
 
-def prepare_structure(source, profile=None, contact_sink=None):
+def prepare_structure(source, profile=None, contact_sink=None, *, native_source_sink=None):
     """Parse one official PDB structure and optionally stream every atom contact.
 
     The caller owns file I/O and bounds on streamed contact bytes/rows. An error
@@ -164,7 +168,7 @@ def prepare_structure(source, profile=None, contact_sink=None):
                 raise InputValidationError("CONTACT_COUNT_MISMATCH", "Detailed contacts differ from measured counts.")
     if input_file_signature(source) != signature:
         raise InputValidationError("INPUT_CHANGED_DURING_PROCESSING", "Structure source changed during preparation.")
-    return validate_facts({
+    facts = validate_facts({
         "schema_version": STRUCTURE_FACTS_SCHEMA_VERSION, "producer_version": __version__,
         "profile": dict(profile), "profile_id": profile_id(profile),
         "structure_identity": structure["structure_identity"], "source_sha256": structure["source_sha256"],
@@ -173,9 +177,15 @@ def prepare_structure(source, profile=None, contact_sink=None):
         "warnings": [{k: w[k] for k in ("code", "message")} for w in structure["input_warnings"]],
         "chains": chains, "pairs": pairs,
     })
+    if native_source_sink is not None:
+        native_source_sink(native_source_record(facts, {
+            c["chain_id"]: c["native_taxid"] for c in structure["atom_data"] if c.get("native_taxid")
+        }))
+    return facts
 
 
-def analyze_prepared(structures, config, output_paths=None, contact_sources=None, provenance=None, *, web_output_dir=None):
+def analyze_prepared(structures, config, output_paths=None, contact_sources=None, provenance=None, *,
+                     native_sources=None, web_output_dir=None):
     """Annotate validated facts anew and export through the ordinary Core writers.
 
     Each contact source is a zero-argument iterator factory, keyed by canonical
@@ -218,7 +228,10 @@ def analyze_prepared(structures, config, output_paths=None, contact_sources=None
             if limits["max_input_files"] is not None and len(seen) > limits["max_input_files"]:
                 raise InputValidationError("INPUT_FILE_COUNT_LIMIT_EXCEEDED", "Too many prepared inputs.")
             payloads.append(payload)
-            materialized.append(materialize_facts(payload, use_embedded_sifts=annotation_config["use_embedded_sifts"]))
+            materialized.append(materialize_facts(
+                payload, use_embedded_sifts=annotation_config["use_embedded_sifts"],
+                native_source=(native_sources or {}).get(identity),
+            ))
         if not payloads:
             raise InputValidationError("NO_PARSEABLE_STRUCTURES", "No prepared inputs were supplied.")
         provenance = prepared_provenance(payloads, provenance)

@@ -26,6 +26,7 @@ SERVER_ENVIRONMENT = {
     "PDB2NET_SIFTS_TSV": "sifts_tsv_path",
     "PDB2NET_UNIPROT_FASTA": "uniprot_fasta_path",
     "PDB2NET_BLAST_DB": "blast_db_path",
+    "PDB2NET_TAXONOMY": "taxonomy_path",
     "PDB2NET_BLASTP": "blastp_executable",
     "PDB2NET_BLAST_CACHE_PATH": "blast_cache_path",
 }
@@ -287,6 +288,7 @@ def _postprocess(cfg: Dict[str, Any], os_key: str) -> None:
         "output_path",
         "cytoscape_path",
         "blast_db_path",
+        "taxonomy_path",
         "blast_cache_path",
         "blastp_executable",
         "diamond.uniref90_db_path",

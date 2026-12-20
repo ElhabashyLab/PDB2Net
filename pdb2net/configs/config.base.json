@@ -18,6 +18,7 @@
     "nucleic_acid_min_all_atom_contacts": 1
   },
   "structure_model_policy": "first",
+  "taxonomy_path": "",
   "workers": { "parsing": "auto", "blast_threads": "auto" },
   "resource_limits": {
     "max_input_files": null,

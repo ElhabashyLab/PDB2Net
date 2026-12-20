@@ -88,7 +88,10 @@ zero-contact chains with eligible atoms remain. Model selection is unchanged.
 - `pdb2net/atom_metadata.py`: sparse preservation of occupancy values that Gemmi defaults would erase.
 - `pdb2net/contact_atoms.py`: shared contact selection, alternative-site counts and minimum-distance CSV witnesses.
 - `pdb2net/unknown_molecule_uniprot.py`: SIFTS, PDB FASTA, and UniProt FASTA annotation logic for known and unknown molecules.
-- `pdb2net/uniprot_matcher.py`: BLAST database creation, BLAST lookup, diagnostics, and SQLite-backed BLAST result caching.
+- `pdb2net/native_sources.py` extracts native author-chain TaxIDs and validates prepared metadata.
+- `pdb2net/taxonomy.py` resolves the optional NCBI lineage snapshot.
+- `pdb2net/uniprot_matcher.py` searches distinct sequences, [selects Swiss-Prot
+  hits by native context](runtime-reference-decisions.md) and caches decisions.
 - `pdb2net/distances.py`: chain interaction detection using configurable CA and all-atom distance thresholds.
 - `pdb2net/detailed_results_exporter.py`: optional atom-level distance CSV export.
 - `pdb2net/visual_style.py`: shared visual profiles, color maps, and linked-identity border annotation.

@@ -112,8 +112,8 @@ for _ in range(2):
     process_molecule_info(data)
     chain = data[0]["atom_data"][0]
     annotations.append([chain["uniprot_id"], chain["molecule_name"]])
-cached = search._cache_get("generation-probe")[0]
-search._cache_put("generation-probe", None)
+cached = search._cache_get("generation-probe") is not None
+search._cache_put("generation-probe", search._no_hit_outcome())
 print(json.dumps({"annotations":annotations, "cached":cached, "profile":profile_id()}))
 '''
     env = {k: v for k, v in os.environ.items() if not k.startswith("PDB2NET_")}
@@ -126,3 +126,105 @@ print(json.dumps({"annotations":annotations, "cached":cached, "profile":profile_
     assert observed[2]["annotations"] == [["Q99999", "Second name"]] * 2
     assert [result["cached"] for result in observed] == [False, True, False]
     assert observed[0]["profile"] == observed[1]["profile"] == observed[2]["profile"]
+
+
+def test_sifts_subset_matches_all_segments_with_aliases_and_overlaps(tmp_path):
+    source = tmp_path / "sifts.tsv"
+    source.write_text(
+        "# PDB\tCHAIN\tSP_PRIMARY\tcustom\n"
+        " 1aBc \tAb\tP12345\t\"first\nsecond\"\n"
+        "1ABC\tAb\tP12345\tthird\n"
+        "pdb_00001ABC\tAb\tQ99999\tother alias\n"
+        "2xyz\tb\tP12345-2\tone\n"
+        "2xyz\tb\tQ99999\ttwo\n"
+        "2xyz\tB\tQ99999\tcase sensitive\n",
+        encoding="utf-8",
+    )
+    path = str(source)
+    full = load_sifts_segments(path)
+    for ids in (("2XYZ",), ("1abc", "PDB_00001abc"), (), ("missing",)):
+        expected = {k: v for k, v in full.items() if k.rsplit("_", 1)[0] in {i.lower() for i in ids}}
+        assert load_sifts_segments(path, ids) == expected
+        assert load_sifts_mapping(path, ids) == {k: v for k, v in load_sifts_mapping(path).items() if k in expected}
+    assert full["1abc_Ab"][0]["custom"] == "first\nsecond"
+
+
+def test_repeated_annotation_changes_id_selection_without_stale_chains(tmp_path, monkeypatch):
+    from pdb2net import unknown_molecule_uniprot as annotation
+
+    source = tmp_path / "sifts.tsv"
+    source.write_text("1abc\tA\tP12345\npdb_00001abc\tA\tQ99999\n2xyz\tA\tQ99999\n")
+    names = tmp_path / "names.fa"
+    names.write_text(">sp|Q99999|TEST Other name\nAAAA\n")
+    monkeypatch.setitem(annotation.config, "sifts_tsv_path", str(source))
+    monkeypatch.setitem(annotation.config, "uniprot_fasta_path", str(names))
+    for key in ("_sifts_loaded_path", "_uniprot_loaded_path", "uniprot_dict",
+                "pdb_to_sifts_segments", "pdb_to_uniprot"):
+        monkeypatch.setattr(annotation, key, getattr(annotation, key))
+    for pdb_id, expected in [("1ABC", None), ("2XYZ", "Q99999"), ("1ABC", None)]:
+        chain = {"chain_id": "A", "uniprot_id": None}
+        data = {"pdb_id": pdb_id, "structure_identity": {"canonical_id": "pdb_0000" + pdb_id},
+                "atom_data": [chain]}
+        annotation.process_molecule_info([data], pdb_fasta_headers={})
+        assert chain["uniprot_id"] == expected
+        if expected is None:
+            assert chain["external_sifts_status"] == "ambiguous_external_mapping"
+        else:
+            assert chain["molecule_name"] == "Other name"
+    annotation.load_sifts_mapping(str(source))
+    assert len(annotation.pdb_to_sifts_segments) == 3
+
+
+def test_name_reader_preserves_fasta_title_conventions(tmp_path):
+    import pytest
+    from Bio import SeqIO
+    from pdb2net.reference_data import load_uniprot_names
+
+    source = tmp_path / "uniprot.fasta"
+    source.write_text(">sp|P12345|ONE First protein\nAA\nAA\n>Q99999 isoform α\nGG\n"
+                      ">sp|P12345|TWO Second  name   \nG\n>id_only\nT\n>tr|Q99999-1|X\tNote Name\nT\n")
+    expected = {}
+    for record in SeqIO.parse(source, "fasta"):
+        parts = record.id.split("|")
+        expected[parts[1] if len(parts) > 1 else record.id] = record.description.split(" ", 1)[-1]
+    assert load_uniprot_names(str(source)) == expected
+    invalid = tmp_path / "invalid.fasta"
+    invalid.write_text("comment before first record\n>test\nA\n")
+    with pytest.raises(ValueError):
+        load_uniprot_names(str(invalid))
+
+
+def test_repeated_batches_preserve_headers_and_out_of_order_records(tmp_path):
+    fasta = tmp_path / "pdb.fa"
+    fasta.write_bytes(b">1ABC_A first\r\nAAAA\r\n>2xyz_B other\r\n"
+                      b"G\r\n>1abc_A replacement\r\nACGT\r\n>pdb_00001ABC_a alias\r\nQ")
+    sifts = tmp_path / "sifts.tsv"
+    sifts.write_bytes(b"# PDB\tCHAIN\tSP_PRIMARY\tfirst\r\n1ABC\tA\tP12345\t1\r\n"
+                      b"2xyz\tB\tQ99999\t2\r\nPDB\tCHAIN\tSP_PRIMARY\tsecond\r\n"
+                      b"1abc\tA\tQ99999\t3\r\npdb_00001ABC\ta\tP12345-2\t4")
+    for lookup, path in [(load_pdb_fasta_headers, str(fasta)), (load_sifts_segments, str(sifts))]:
+        assert lookup(path, ("2xyz",))
+        result = lookup(path, ("1ABC", "pdb_00001ABC"))
+        assert set(result) == {"1abc_A", "pdb_00001abc_a"}
+        assert result == {k: v for k, v in lookup(path).items() if k != "2xyz_B"}
+        assert not lookup(path, ("absent",))
+    assert result["1abc_A"][0]["first"] == "1"
+    assert result["1abc_A"][1]["second"] == "3"
+
+
+def test_repeated_lookup_preserves_universal_newlines_and_quoted_tsv(tmp_path):
+    fasta = tmp_path / "pdb.fa"
+    fasta.write_bytes(b">1abc_A first\rA\r>2xyz_B second\rG\r")
+    mapping = tmp_path / "mapping.tsv"
+    mapping.write_text('1abc\tA\tP12345\t1\n"2xyz"\t"B"\tQ99999\t"first\nsecond"\n')
+    assert load_pdb_fasta_headers(str(fasta), ("1abc",))
+    assert load_sifts_segments(str(mapping), ("1abc",))
+    assert load_pdb_fasta_headers(str(fasta), ("2xyz",)) == {"2xyz_B": {"info": "second"}}
+    assert load_sifts_segments(str(mapping), ("2xyz",))["2xyz_B"][0]["res_beg"] == "first\nsecond"
+
+
+def test_indexed_fasta_ignores_invalid_utf8_like_the_streaming_reader(tmp_path):
+    fasta = tmp_path / "input.fa"
+    fasta.write_bytes(b">1abc_A first\nACD\n\xff>2xyz_B second\nGG\n")
+    assert load_pdb_fasta_headers(str(fasta), ("1abc",))
+    assert load_pdb_fasta_headers(str(fasta), ("2xyz",)) == {"2xyz_B": {"info": "second"}}

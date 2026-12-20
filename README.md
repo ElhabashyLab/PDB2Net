@@ -273,6 +273,13 @@ policy. For example:
 Detailed CSVs then use model-qualified chain IDs such as `1ABC:model2:A` in
 `Chain_A` and `Chain_B`; the default `"first"` mode keeps author chain IDs.
 
+### Swiss-Prot chain annotation
+
+Unresolved chains use BLASTP with `lineage_resolve`. Set `taxonomy_path` or
+`PDB2NET_TAXONOMY` to a [versioned NCBI lineage snapshot](docs/runtime-reference-decisions.md)
+to check native source compatibility. Without it, competing full matches remain
+ambiguous and partial hits still require 95% observed query identity.
+
 ### Optional DIAMOND/UniRef90 fallback
 
 PDB2Net can optionally run DIAMOND against a local UniRef90 DIAMOND database

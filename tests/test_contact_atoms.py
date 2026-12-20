@@ -282,3 +282,43 @@ def test_chain_pair_iteration_preserves_order_and_models_without_quadratic_stora
     finally:
         tracemalloc.stop()
     assert peak < 1_000_000  # the iterator must not retain all 124,750 pair tuples
+
+
+@pytest.mark.parametrize("axis", range(3))
+@pytest.mark.parametrize("radius", [5., 12.])
+def test_separated_chain_boxes_skip_tree_queries_in_both_directions(axis, radius):
+    site = residue(1, [("CA", 0., "A", .5), ("CA", .1, "B", .5)])
+    distant = residue(2, [("CA", 0., "", 1.)])
+    distant["atoms"][0]["coordinates"][axis] = radius + 1.
+    left, right = ContactView(chain(site)), ContactView(chain(distant))
+    # No tree operation is valid on these sentinels.
+    left.tree = right.tree = object()
+    for a, b in ((left, right), (right, left)):
+        assert count_contacts(a, b, radius) == 0
+        assert list(unique_contacts(a, b, radius)) == []
+
+
+def test_pruning_keeps_nonfirst_alternative_and_sorted_minimum_witnesses():
+    left = ContactView(chain(residue(5, [("CA", -4.533, "", 1.)])))
+    right = ContactView(chain(
+        residue(7, [("CA", 50., "A", .5), ("CA", .467, "B", .5)]),
+        residue(3, [("CA", .468, "A", .5), ("CA", .469, "B", .5)]),
+        residue(2, [("CA", -4., "A", .5), ("CA", -4.5, "B", .5)]),
+    ))
+    assert count_contacts(left, right, 5.) == count_contacts(right, left, 5.) == 2
+    rows = list(unique_contacts(left, right, 5., budget=DetailedInteractionBudget(max_rows=2)))
+    assert [(b.site[0], b.altloc) for _, b, _ in rows] == [("2", "B"), ("7", "B")]
+    assert [distance for _, _, distance in rows] == pytest.approx([0.033, 5.])
+
+
+def test_dense_candidates_share_existing_keys_and_preserve_budget(monkeypatch):
+    from pdb2net import contact_atoms
+
+    a = ContactView(chain(residue(1, [("CA", 0., "A", .5), ("CA", .1, "B", .5)])))
+    b = ContactView(chain(*(residue(i, [("CA", .2, "", 1.)]) for i in range(50))))
+    with monkeypatch.context() as patch:
+        patch.setattr(contact_atoms.np, "flatnonzero", lambda *_: pytest.fail("Dense sites need no extra index"))
+        assert count_contacts(a, b, 5.) == 50
+        assert len(list(unique_contacts(a, b, 5.))) == 50
+        with pytest.raises(InputValidationError, match="DETAILED_INTERACTION_ROW_LIMIT_EXCEEDED"):
+            list(unique_contacts(a, b, 5., budget=DetailedInteractionBudget(max_rows=0)))

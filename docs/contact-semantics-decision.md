@@ -68,6 +68,17 @@ increase the scientific cutoff. Pairs just outside remain excluded. Original CIF
 number tokens with precision beyond the parsed floats are not reconstructed.
 The same decision applies to counts and detailed witnesses at both radii.
 
+## Skipping empty regions
+
+The search skips two chains when their coordinate ranges on at least one
+axis are separated by more than the guarded outer radius. For alternative
+positions and detailed exports, a counts-only tree query identifies sites
+with any possible neighbour. All positions of each retained site still enter
+the original distance and tie checks. No table of candidate pairs is allocated.
+The ordinary count path without alternative positions keeps its dual-tree
+search. These changes leave the geometry profile, contact cutoffs, order of
+witnesses and row budget unchanged.
+
 ## Interaction filters and models
 
 With the default profile, protein pairs must have at least ten C-alpha pairs

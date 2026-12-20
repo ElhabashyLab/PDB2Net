@@ -142,7 +142,9 @@ class ContactView:
         self.positions = list(contact_positions(chain, extraction_type))
         self.coordinates = np.array([p.coordinates for p in self.positions], dtype=float).reshape(-1, 3)
         self.tree = cKDTree(self.coordinates) if self.positions else None
-        self.coordinate_scale = max(abs(self.coordinates.min()), abs(self.coordinates.max())) if self.positions else 0.
+        self.mins = self.tree.mins if self.tree is not None else ()
+        self.maxes = self.tree.maxes if self.tree is not None else ()
+        self.coordinate_scale = max(abs(min(self.mins)), abs(max(self.maxes))) if self.positions else 0.
         groups: dict[SiteKey, list[int]] = {}
         for index, position in enumerate(self.positions):
             groups.setdefault(position.site, []).append(index)
@@ -155,6 +157,22 @@ def _radius_bounds(left: ContactView, right: ContactView, radius: float):
     # comparison. This guard selects candidates; it is NOT a contact tolerance.
     guard = 8 * math.ulp(max(left.coordinate_scale, right.coordinate_scale, radius))
     return max(0., radius - guard), radius + guard, guard
+
+
+def _separated(left: ContactView, right: ContactView, outer: float) -> bool:
+    # Only reject when an entire axis lies outside the guarded search radius.
+    return any(left.mins[i] - right.maxes[i] > outer or right.mins[i] - left.maxes[i] > outer
+               for i in range(3))
+
+
+def _candidate_sites(left: ContactView, right: ContactView, outer: float):
+    """Prune empty sites with one counts-only search, without building any pair lists."""
+    if len(right.groups) == 1:
+        return right.groups.keys()
+    counts = left.tree.query_ball_point(right.coordinates, outer, return_length=True)
+    if counts.all():
+        return right.groups.keys()
+    return {right.positions[i].site for i in np.flatnonzero(counts)}
 
 
 def _contact_distance(a, b, radius: float, guard: float):
@@ -174,6 +192,8 @@ def count_contacts(left: ContactView, right: ContactView, radius: float) -> int:
     if left.tree is None or right.tree is None:
         return 0
     inner, outer, guard = _radius_bounds(left, right, radius)
+    if _separated(left, right, outer):
+        return 0
     if not left.has_alternatives and not right.has_alternatives:
         inside, candidates = map(int, left.tree.count_neighbors(right.tree, [inner, outer]))
         if inside == candidates:
@@ -192,9 +212,9 @@ def count_contacts(left: ContactView, right: ContactView, radius: float) -> int:
             inside += sum(_contact_distance(left.coordinates[i], point, radius, guard) is not None for i in shell)
         return inside
     total = 0
-    for indices in right.groups.values():
+    for site in _candidate_sites(left, right, outer):
         neighbours: set[SiteKey] = set()
-        for index in indices:
+        for index in right.groups[site]:
             point = right.coordinates[index]
             neighbours.update(left.positions[i].site for i in left.tree.query_ball_point(point, outer)
                               if _contact_distance(left.coordinates[i], point, radius, guard) is not None)
@@ -207,8 +227,10 @@ def unique_contacts(left: ContactView, right: ContactView, radius: float, *, bud
     if left.tree is None or right.tree is None:
         return
     inner, outer, guard = _radius_bounds(left, right, radius)
-    maximum_left_positions = max(map(len, left.groups.values()))
-    for site_b in sorted(right.groups):
+    if _separated(left, right, outer):
+        return
+    maximum_left_positions = max(map(len, left.groups.values())) if budget is not None else 1
+    for site_b in sorted(_candidate_sites(left, right, outer)):
         minima: dict[SiteKey, tuple[float, int, int]] = {}
         indices_b = right.groups[site_b]
         for index_b in indices_b:

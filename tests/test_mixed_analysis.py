@@ -10,6 +10,7 @@ from pdb2net import pipeline
 from pdb2net.config_loader import activate_config, config
 from pdb2net.input_contract import InputValidationError
 from pdb2net.structure_analysis import analyze_mixed, prepare_structure, reusable_upload
+from pdb2net.structure_facts import prepared_provenance
 from scripts.compare_cx2_outputs import compare_directories
 
 DATA = Path(__file__).parent / "fixtures/core_reference/structures"
@@ -97,6 +98,22 @@ def test_mixed_rejects_duplicate_identity_and_combined_count_limit(tmp_path, set
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("structures", [[], None])
+def test_mixed_rejects_provenance_without_prepared_inputs(tmp_path, settings, structures):
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    source = inputs / "1bna.cif"
+    source.write_bytes((DATA / source.name).read_bytes())
+    provenance = prepared_provenance([prepare_structure(source)])
+    web = tmp_path / "web"
+    with pytest.raises(InputValidationError, match="INVALID_STRUCTURE_FACTS"):
+        analyze_mixed(inputs, structures, settings, provenance=provenance, web_output_dir=str(web))
+    report = json.loads((web / "summary.json").read_text())
+    assert report["status"] == "failed" and report["prepared_inputs"] is None
+    assert report["networks"] == report["interactions"] == []
+
+
+@pytest.mark.integration
 def test_upload_changed_after_preflight_cannot_be_replaced(tmp_path, settings, monkeypatch):
     inputs = tmp_path / 'inputs'
     inputs.mkdir()
@@ -127,7 +144,8 @@ def test_incompatible_upload_candidate_retains_raw_outputs_and_diagnostics(tmp_p
         settings['distance_thresholds']['all_atoms_radius'] = 4.
     activate_config(settings)
     raw = pipeline.run_pipeline(str(inputs))
-    mixed = analyze_mixed(inputs, [facts], settings, upload_sources={'pdb_00001bna': str(source)},
+    mixed = analyze_mixed(inputs, [facts], settings, provenance=prepared_provenance([facts]),
+                          upload_sources={'pdb_00001bna': str(source)},
                           web_output_dir=str(tmp_path / 'web'))
     comparison = compare_directories(Path(mixed.run_output_path), Path(raw.run_output_path), 1.)
     assert comparison['status'] == 'PASS' and comparison['files']

@@ -130,6 +130,10 @@ canonical PDB IDs to selected files in the input directory; other prepared facts
 represent explicit additional inputs. All inputs enter one final network export
 and share the detailed-output budget. The combined input count is bounded.
 
+If supplied, `provenance` must match all prepared candidates before upload
+reuse is decided. Omit it or pass `None` when supplying no prepared structures.
+Otherwise the run fails with `INVALID_STRUCTURE_FACTS`.
+
 Replacement is conservative: exact expanded source hash, matching stored radii
 and model policy, matching official filename identity and input format, and
 warning-free stored facts. Incompatible upload candidates follow the ordinary

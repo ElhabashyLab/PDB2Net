@@ -214,7 +214,9 @@ def test_file_diagnostics_are_not_truncated_by_general_warning_limit():
 
     ordinary = [{"code": "OTHER", "message": "other"}] * 105
     excluded = [{"code": "INPUT_FILE_SKIPPED", "message": f"file-{i}.pdb: NO_VALID_CHAINS"} for i in range(150)]
-    assert _public_diagnostics(ordinary + excluded) == ordinary[:100] + excluded
+    first = {"code": "NEGATIVE_OCCUPANCY_ATOMS_SKIPPED", "message": "first.pdb: excluded 1 position"}
+    last = {"code": "NEGATIVE_OCCUPANCY_ATOMS_SKIPPED", "message": "last.pdb: excluded 2 positions"}
+    assert _public_diagnostics([first, *ordinary, *excluded, last]) == [first, *ordinary[:100], *excluded, last]
 
 
 @pytest.mark.parametrize("include_good", [True, False])

@@ -130,6 +130,7 @@ def test_profile_stays_equal_to_existing_published_profile():
     assert profile_id() == '4470c9971dfecf118c832a80b62f0dbab3e4d37c1a33a02a9cca9cd3c3c4fc7c'
 
 
+@pytest.mark.integration
 def test_raw_and_prepared_contacts_csv_and_warning_match_independent_geometry(tmp_path, integration_config):
     cfg = copy.deepcopy(integration_config)
     cfg.update(output_path=str(tmp_path / 'runs'), export_detailed_interactions=True)

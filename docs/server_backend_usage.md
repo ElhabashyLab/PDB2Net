@@ -284,6 +284,9 @@ unknown-occupancy heavy-atom positions. Nonnumeric/nonfinite values and a model
 above the limit remain `INVALID_ATOM_OCCUPANCY` file exclusions. This is part of
 normal parsing, not an additional upload inspection or a configurable option.
 
+The public summary keeps both `INPUT_FILE_SKIPPED` and
+`NEGATIVE_OCCUPANCY_ATOMS_SKIPPED` outside the limit of 100 other warnings.
+
 | Outcome | CLI / Core summary | Adapter interpretation |
 | --- | --- | --- |
 | All inputs analyzed | Exit 0, `success` | Completed; display any other warnings. |

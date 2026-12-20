@@ -1409,11 +1409,11 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
         inventory = inspect_input_files(file_paths, errors_by_path=file_errors)
         _combined_graph_limits()
         preflight_identities = _preflight_structure_identities(file_paths, inventory, errors_by_path=file_errors)
+        payloads = []
         if prepared_structures is not None:
             from .structure_analysis import reusable_upload
             from .structure_facts import (MAX_REQUEST_CHAINS, MAX_REQUEST_PAIRS, geometry_profile,
                                           materialize_facts, prepared_provenance as make_provenance, validate_facts)
-            payloads = []
             seen_prepared = set()
             uploads = dict(prepared_uploads or {})
             total_chains = total_pairs = 0
@@ -1471,6 +1471,8 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
                 selected_provenance = dict(original_provenance)
                 used = {payload["structure_identity"]["canonical_id"] for payload in prepared_payloads}
                 selected_provenance["entries"] = [entry for entry in original_provenance["entries"] if entry["pdb_id"] in used]
+        if prepared_provenance is not None and not payloads:
+            raise InputValidationError("INVALID_STRUCTURE_FACTS", "Prepared provenance requires prepared structures.")
         _validate_required_reference_files()
         output_paths = create_run_output_paths(config["output_path"])
         limits = _resource_limits()

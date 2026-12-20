@@ -107,6 +107,39 @@ def test_prepared_real_outputs_match_raw_without_sources(tmp_path, monkeypatch, 
 
 
 @pytest.mark.integration
+def test_network_formats_raw_and_prepared_keep_web_contract(tmp_path, settings):
+    from networkx import read_graphml
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    path = inputs / "4hhb.pdb"
+    path.write_bytes((DATA / "structures" / path.name).read_bytes())
+    settings.update(network_formats=["cx2", "graphml", "csv"], export_detailed_interactions=False)
+    activate_config(settings)
+    raw = pipeline.run_pipeline(str(inputs), web_output_dir=str(tmp_path / "web"))
+    facts = prepare_structure(path)
+    path.unlink()
+    prepared = analyze_prepared([facts], settings)
+    for output in (raw, prepared):
+        manifest = json.loads(Path(output.summary_file).read_text())
+        assert manifest["config"]["network_formats"] == settings["network_formats"]
+        assert manifest["outputs"]["interaction_csv_files"] == []
+        assert manifest["counts"]["network_files"] == 8
+        assert all(Path(file).is_file() for file in manifest["outputs"]["network_files"])
+        graph = read_graphml(Path(output.chain_dir, "Chain_Interaction_Network_4HHB.graphml"))
+        assert len(graph.nodes) == 4 and len(graph.edges) == 5
+        assert sum(e["all_atoms_count"] for *_, e in graph.edges(data=True)) == 1814
+        assert {n["uniprot_id"] for _, n in graph.nodes(data=True)} == {"P69905", "P68871"}
+        source = "4hhb.pdb" if output is raw else "pdb:pdb_00004hhb"
+        assert {n["source_file"] for _, n in graph.nodes(data=True)} == {source}
+    for file in Path(raw.chain_dir).iterdir():
+        # Prepared facts identify the exact same structure by its official ID.
+        assert file.read_bytes().replace(b"4hhb.pdb", b"pdb:pdb_00004hhb") == Path(prepared.chain_dir, file.name).read_bytes()
+    web = json.loads((tmp_path / "web/summary.json").read_text())
+    assert web["interactions"] == [] and len(web["networks"]) == 2
+    assert all(f.suffix == ".cx2" for f in (tmp_path / "web/networks").iterdir())
+
+
+@pytest.mark.integration
 def test_compression_and_references_do_not_define_geometry(tmp_path, settings):
     source = DATA / "structures/1bna.cif"
     facts = prepare_structure(source)

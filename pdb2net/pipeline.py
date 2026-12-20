@@ -353,6 +353,15 @@ def _validate_analysis_config() -> None:
                 "INVALID_NETWORK_CONFIG", f"networks.{field} must be true or false."
             )
 
+    formats = config.get("network_formats", ["cx2"])
+    if (not isinstance(formats, list) or not formats
+            or any(item not in ("cx2", "csv", "graphml") for item in formats)
+            or len(set(formats)) != len(formats)):
+        raise InputValidationError(
+            "INVALID_EXPORT_CONFIG",
+            "network_formats must be a non-empty list of distinct formats from cx2, csv and graphml.",
+        )
+
     if config.get("layout_mode", "python_fast") != "python_fast":
         raise InputValidationError(
             "INVALID_LAYOUT_MODE",
@@ -738,6 +747,12 @@ def _validate_web_reference_manifest(web_output_dir: str | None) -> None:
         raise InputValidationError(
             "REFERENCE_MANIFEST_ID_REQUIRED",
             "Web-output runs require a non-empty reference_manifest_id before processing starts.",
+        )
+    if (web_output_dir and any(config["networks"][key] for key in NETWORK_OUTPUT_FIELDS)
+            and "cx2" not in config.get("network_formats", ["cx2"])):
+        raise InputValidationError(
+            "INVALID_EXPORT_CONFIG",
+            "Include cx2 in network_formats when publishing networks with --web-output-dir.",
         )
 
 
@@ -1221,6 +1236,7 @@ def _config_snapshot(network_config: Dict[str, Any]) -> Dict[str, Any]:
     """Return the small config subset useful for manifests and webserver jobs."""
     return {
         "networks": network_config,
+        "network_formats": config.get("network_formats", ["cx2"]),
         "network_annotations": network_annotation_config(),
         "distance_thresholds": config.get("distance_thresholds", {}),
         "interaction_filters": config.get("interaction_filters", {}),

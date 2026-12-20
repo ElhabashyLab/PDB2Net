@@ -7,7 +7,7 @@ import math
 import numbers
 import os
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from .artifact_names import portable_artifact_stem
 from .visual_style import VISUAL_TUNING, get_network_visual_profile
@@ -195,8 +195,10 @@ def export_cx2_headless(
     edges_df_for_export: Any,
     color_map: Mapping[str, str],
     positions: Mapping[str, Mapping[str, Any]],
+    *,
+    formats: Sequence[str] = ("cx2",),
 ) -> None:
-    """Write one deterministic CX2 document with inline attributes/layout."""
+    """Normalize once for all formats, keeping CX2 as the default output."""
     os.makedirs(run_output_path, exist_ok=True)
     out_path = Path(run_output_path) / f"{portable_artifact_stem(network_title)}.cx2"
     profile = get_network_visual_profile(network_title)
@@ -335,6 +337,17 @@ def export_cx2_headless(
         "nodes": {name: {"d": node_attr_types[name]} for name in node_fields},
         "edges": {name: {"d": edge_attr_types[name]} for name in edge_fields},
     }
+    if "csv" in formats or "graphml" in formats:
+        from .network_export import write_tables, write_graphml
+
+        if {"x", "y"}.intersection(node_fields):
+            raise ValueError("CSV and GraphML reserve the node fields x and y for layout coordinates.")
+        if "csv" in formats:
+            write_tables(out_path, nodes_aspect, edges_aspect, declaration_values)
+        if "graphml" in formats:
+            write_graphml(out_path, network_title, nodes_aspect, edges_aspect, declaration_values)
+    if "cx2" not in formats:
+        return
     declarations = {
         "attributeDeclarations": [
             {scope: declaration_values[scope] for scope in CX2_DECLARATION_SCOPES}

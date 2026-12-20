@@ -31,7 +31,7 @@ populates missing entries. See [prepared structures](prepared_structures.md).
 6. Detect interactions with SciPy `cKDTree` distance searches and optionally write detailed tables,
    using the same polymer/occupancy selection and unique atom-site pair rule.
 7. Compact completed structures to chain metadata and polymer lengths, releasing atom coordinates.
-8. Export per-PDB and combined chain/protein networks as CX2 from the accumulated summaries.
+8. Export per-PDB and combined chain/protein networks in the configured formats from the accumulated summaries.
 9. Optionally create networks in a running Cytoscape session.
 
 Raw runs exclude explicitly recognized file-content failures during the existing
@@ -95,7 +95,8 @@ zero-contact chains with eligible atoms remain. Model selection is unchanged.
 - `pdb2net/distances.py`: chain interaction detection using configurable CA and all-atom distance thresholds.
 - `pdb2net/detailed_results_exporter.py`: optional atom-level distance CSV export.
 - `pdb2net/visual_style.py`: shared visual profiles, color maps, and linked-identity border annotation.
-- `pdb2net/cx2_export.py`: headless CX2 JSON generation.
+- `pdb2net/cx2_export.py` normalizes network records and writes CX2.
+- `pdb2net/network_export.py` writes optional CSV tables and GraphML from those same records.
 - `pdb2net/cytoscape.py`: live Cytoscape/py4cytoscape integration and the public network export entry point.
 - `pdb2net/protein_network.py`: aggregation from chain interactions to protein-level networks.
 - `pdb2net/outputs.py`: per-run output folders and the versioned run/web output contract.

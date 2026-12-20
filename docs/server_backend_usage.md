@@ -209,6 +209,14 @@ Run directories are reserved atomically. Concurrent runs that start during the
 same second receive distinct names; collisions use suffixes such as `_2` while
 retaining the timestamp prefix.
 
+The local manifest and run summary list each selected network file in
+`outputs.network_files`, including `*.graphml`, `*_nodes.csv` and `*_edges.csv`.
+`counts.network_files` counts files. The effective `config.network_formats`
+defaults to `["cx2"]`. Detailed atom tables remain in `interaction_csv_files`.
+When publishing networks with `--web-output-dir`, include `cx2` in the list.
+Additional formats stay in the local run directory. The web output contract
+remains 3.1 and carries only CX2 networks and the optional atom tables.
+
 When `--web-output-dir` is provided, PDB2Net also creates a stable
 user-facing structure:
 

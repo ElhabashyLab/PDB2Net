@@ -88,7 +88,7 @@ def ensure_cytoscape_running():
 def create_cytoscape_network(
     results, network_title="Protein_Interaction_Network", run_output_path=".", nodes_data=None
 ):
-    """Create a network either headlessly (CX2 only) or inside Cytoscape, then export CX2."""
+    """Write the selected formats, optionally opening the network in Cytoscape."""
 
     def _verbose_enabled() -> bool:
         return os.environ.get("PDB2NET_VERBOSE", "").strip().lower() in {
@@ -281,8 +281,14 @@ def create_cytoscape_network(
         layout_mode=config.get("layout_mode", "python_fast"),
     )
 
+    def write_network():
+        export_cx2_headless(
+            network_title, run_output_path, nodes_df, edges_df, color_map, positions,
+            formats=config.get("network_formats", ["cx2"]),
+        )
+
     if not config.get("open_in_cytoscape", True):
-        export_cx2_headless(network_title, run_output_path, nodes_df, edges_df, color_map, positions)
+        write_network()
         return
 
     p4c = _get_py4cytoscape()
@@ -316,9 +322,7 @@ def create_cytoscape_network(
     except Exception as e:
         if _verbose_enabled():
             print(f"[cytoscape] Error creating network: {e}")
-        # The portable CX2 artifact is the output contract even when the
-        # optional live Cytoscape integration is unavailable.
-        export_cx2_headless(network_title, run_output_path, nodes_df, edges_df, color_map, positions)
+        write_network()
         return
 
     if combined_network:
@@ -422,7 +426,7 @@ def create_cytoscape_network(
 
     # Do not turn serialization/disk failures into a successful run with
     # silently missing artifacts.
-    export_cx2_headless(network_title, run_output_path, nodes_df, edges_df, color_map, positions)
+    write_network()
 
 
 def generate_nodes_from_atom_data(atom_data, pdb_id=None):

@@ -39,7 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--output-dir", required=True, help="Folder where timestamped internal run output is written.")
     run.add_argument("--web-output-dir", help="Optional stable output folder with summary.json, networks/, and interactions/.")
     run.add_argument("--config", help="Optional JSON config file loaded after local config.")
-    run.add_argument("--headless", action="store_true", help="Disable live Cytoscape and write CX2 files only.")
+    run.add_argument("--headless", action="store_true", help="Disable live Cytoscape and write the configured network formats.")
     run.add_argument("--open-in-cytoscape", choices=["true", "false"], help="Explicitly enable or disable Cytoscape UI export.")
     run.add_argument("--pdb-fasta", help="Path to pdb_seqres.txt.")
     run.add_argument("--uniprot-fasta", help="Path to UniProt Swiss-Prot FASTA.")

@@ -84,21 +84,21 @@ def create_run_output_paths(base_output_path: str, timestamp: str | None = None)
     )
 
 
-def _sorted_files(directory: str, suffix: str) -> list[str]:
+def _sorted_files(directory: str, suffix: str | tuple[str, ...]) -> list[str]:
     """Return generated files with stable ordering for manifests."""
     root = Path(directory)
     if not root.exists():
         return []
-    return [str(path) for path in sorted(root.glob(f"*{suffix}")) if path.is_file()]
+    return [str(path) for path in sorted(root.iterdir()) if path.name.endswith(suffix) and path.is_file()]
 
 
 def collect_generated_outputs(output_paths: RunOutputPaths) -> dict[str, Any]:
     """Collect generated run artifacts without changing the internal layout."""
-    network_files = (
-        _sorted_files(output_paths.combined_dir, ".cx2")
-        + _sorted_files(output_paths.protein_dir, ".cx2")
-        + _sorted_files(output_paths.chain_dir, ".cx2")
-    )
+    network_files = [
+        path
+        for directory in (output_paths.combined_dir, output_paths.protein_dir, output_paths.chain_dir)
+        for path in _sorted_files(directory, (".cx2", ".graphml", "_nodes.csv", "_edges.csv"))
+    ]
     interaction_csv_files = _sorted_files(output_paths.distances_dir, ".csv")
     runtime_analysis = output_paths.log_file if Path(output_paths.log_file).exists() else None
 
@@ -716,7 +716,8 @@ def collect_web_outputs(
         "interaction_csv_files": [],
         "runtime_analysis": None,
     }
-    network_sources = [Path(path) for path in generated["network_files"]]
+    # Web contract 3.1 carries original CX2 only. Other formats stay in the local run.
+    network_sources = [Path(path) for path in generated["network_files"] if path.endswith(".cx2")]
     interaction_sources = [Path(path) for path in generated["interaction_csv_files"]]
     artifact_sources = network_sources + interaction_sources
     if len(artifact_sources) > MAX_WEB_ARTIFACTS:

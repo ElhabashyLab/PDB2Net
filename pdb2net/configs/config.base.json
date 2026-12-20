@@ -5,6 +5,7 @@
     "protein_per_pdb": true,
     "combined_protein_network": true
   },
+  "network_formats": ["cx2"],
   "network_annotations": {
     "use_embedded_sifts": true,
     "tooltip_fields": ["uniprot"],

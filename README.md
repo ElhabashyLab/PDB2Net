@@ -11,7 +11,7 @@ It uses **Gemmi** for structure parsing, **SciPy cKDTree** for distance-based in
 - Protein-level and chain-level networks  
 - Full UniProt annotation via SIFTS and BLAST+, including embedded SIFTS in enriched NextGen mmCIF
 - Configurable UniProt, Pfam, CATH, and SCOP2 segment annotations in existing CX2 tooltips
-- Export of chain, protein, and combined networks (CX2 format)  
+- Export of chain, protein, and combined networks as CX2, CSV and GraphML
 - Machine-readable, configuration-free capability contract for deployment compatibility checks
 
 ## Documentation
@@ -125,6 +125,7 @@ configuration error.
     "protein_per_pdb": true,
     "combined_protein_network": true
   },
+  "network_formats": ["cx2"],
   "network_annotations": {
     "use_embedded_sifts": true,
     "tooltip_fields": ["uniprot"],
@@ -565,13 +566,35 @@ Valid PDB/mmCIF files found in `input_folder_path`
 
 ## Outputs
 
+Set `network_formats` in your configuration file to choose one or more formats
+for every enabled network. Omit it to keep the default `["cx2"]`. For example,
+to write all three formats and a separate table of atom contacts per structure,
+include these settings in your JSON file.
+
+```json
+{
+  "network_formats": ["cx2", "csv", "graphml"],
+  "export_detailed_interactions": true
+}
+```
+
+Use `["csv", "graphml"]` to skip CX2 in a standalone run. The two network
+tables share numeric node IDs with CX2. Join `source` and `target` to `id`.
+An isolated node still has its own row. CSV prefixes formula-like text with an
+apostrophe for spreadsheets. GraphML preserves the original strings, typed
+attributes and layout coordinates, with IDs such as `n0` and `e0`.
+Both keep the interaction type and `all_atoms_count`, including zero-weight
+identity links. Atom-contact export is independent of the network formats.
+
 | File/Folder                 | Description                                                                    |
 | --------------------------- | ------------------------------------------------------------------------------ |
 | `runtime_analysis.txt`      | Timing summary (parsing, classification, BLAST, interaction, exports)          |
 | `manifest.json` / `run_summary.json` | Machine-readable run status, inputs, generated files, counts, config snapshot, contract/package versions, warnings, and errors |
 | `outputs/summary.json`      | Stable web-output summary with copied outputs, counts, status, config snapshot, warnings, and errors when `--web-output-dir` is used |
 | `*.cx2`                     | Cytoscape networks (Chain/Protein/Combined), portable CX2                      |
-| `detailed_interactions.csv` | Per-atom residue/atom distance pairs (if `export_detailed_interactions: true`) |
+| `*.graphml` | Undirected network with node and edge attributes |
+| `*_nodes.csv`, `*_edges.csv` | A pair of UTF-8 tables per network |
+| `*_detailed_interactions.csv` | Per-atom residue/atom distance pairs (if `export_detailed_interactions: true`) |
 | `error_in_batch_log/`                     | Batch/runtime logs                                                             |
 
 
@@ -588,11 +611,11 @@ Valid PDB/mmCIF files found in `input_folder_path`
 ## Cytoscape Behavior (important)
 
 **Headless / Server** (`open_in_cytoscape: false`)  
-→ Only **CX2** files are written (no `.cyjs`).  
-→ Deterministic positions and visual mappings are embedded.
+PDB2Net writes the configured network files. CX2 includes deterministic
+positions and visual mappings.
 
 **Desktop** (`open_in_cytoscape: true`)  
-→ Networks are created in **Cytoscape** via *py4cytoscape* and also exported as **CX2**.
+PDB2Net also creates networks in **Cytoscape** via *py4cytoscape*.
 
 ## Citation
 

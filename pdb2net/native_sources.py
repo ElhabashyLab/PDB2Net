@@ -99,12 +99,37 @@ def prepare_native_sources(payload: bytes, facts: dict) -> dict:
     return _native_sources_from_verified_bytes(payload, facts)
 
 
+def _without_atom_site_loop(payload: bytes) -> bytes:
+    """Omit a conventional wwPDB coordinate loop only on previously verified input."""
+    header = re.search(
+        rb"\nloop_[ \t]*\r?\n(?:_atom_site\.\w+[ \t]*\r?\n)+(?=(?:ATOM|HETATM)[ \t])",
+        payload, re.IGNORECASE,
+    )
+    if not header:
+        return payload
+    # A loop printed inside a semicolon-delimited text field is not a table.
+    if sum(payload.count(marker, 0, header.start()) for marker in (b"\n;", b"\r;")) % 2:
+        return payload
+    end = payload.find(b"\n#", header.end())
+    # A comment can occur inside a loop. Require an unambiguous next item or EOF.
+    boundary = re.compile(rb"\n#[ \t]*(?:\Z|\r?\n(?:\Z|_|loop_[ \t]*\r?\n))", re.IGNORECASE)
+    if end == -1 or not boundary.match(payload, end):
+        return payload
+    # Never skip a possible tag, CIF control word, text delimiter or UTF-8 error.
+    chunk_size = 1024 * 1024
+    for start in range(header.end(), end, chunk_size):
+        chunk = payload[start:min(start + chunk_size, end)]
+        if not chunk.isascii() or b"_" in chunk or b";" in chunk:
+            return payload
+    return payload[:header.start()] + payload[end:]
+
+
 def _native_sources_from_verified_bytes(payload: bytes, facts: dict) -> dict:
-    text = payload.decode("utf-8-sig")
     if facts["input_format"] == "mmcif":
+        text = _without_atom_site_loop(payload).decode("utf-8-sig")
         taxids = mmcif_native_taxids(gemmi.cif.read_string(text).sole_block())
     else:
-        taxids = pdb_native_taxids(text)
+        taxids = pdb_native_taxids(payload.decode("utf-8-sig"))
     return native_source_record(facts, taxids)
 
 

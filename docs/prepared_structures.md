@@ -83,6 +83,11 @@ For an existing revision, call
 Core checks the source size and SHA-256 and extracts only metadata. This
 requires the original uncompressed contents, with no contact calculation.
 The input can come from a differently compressed copy of those contents.
+For already verified mmCIF inputs, Core omits a recognized wwPDB atom-site
+loop before parsing metadata with Gemmi. This avoids building the coordinate
+table again and retains categories on either side of it. Ambiguous layouts
+use the full parser. The hash still covers all expanded bytes, including
+the coordinates.
 
 Both analysis functions accept `native_sources`, a mapping from canonical PDB ID
 to record. Core checks the version, identity, source hash, chain membership

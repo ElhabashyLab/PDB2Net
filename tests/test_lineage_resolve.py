@@ -10,7 +10,9 @@ import pytest
 
 from pdb2net import config_loader, pipeline, uniprot_matcher as matcher
 from pdb2net.input_contract import InputValidationError
-from pdb2net.native_sources import mmcif_native_taxids, pdb_native_taxids, prepare_native_sources
+from pdb2net.native_sources import (
+    _without_atom_site_loop, mmcif_native_taxids, pdb_native_taxids, prepare_native_sources,
+)
 from pdb2net.structure_analysis import prepare_structure, reusable_upload
 from pdb2net.structure_facts import canonical_json, materialize_facts, profile_id
 from pdb2net.taxonomy import Taxonomy, configured_taxonomy
@@ -166,6 +168,42 @@ _entity_poly.pdbx_strand_id
     assert mmcif_native_taxids(block) == {"A": 9606, "BB": 9606, "E": 123, "G": 32630}
 
 
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+def test_native_backfill_omits_coordinates_but_keeps_later_categories(newline):
+    payload = b"""\xef\xbb\xbfdata_test
+_entity_poly.entity_id 1
+_entity_poly.pdbx_strand_id 'Ab, B'
+#
+loop_
+_ATOM_SITE.group_PDB
+_atom_site.id
+ATOM 1
+HETATM 2
+#
+loop_
+_entity_src_nat.entity_id
+_entity_src_nat.pdbx_ncbi_taxonomy_id
+1 9606
+""".replace(b"\n", newline)
+    reduced = _without_atom_site_loop(payload)
+    assert b"ATOM 1" not in reduced and b"HETATM 2" not in reduced
+    for data in (payload, reduced):
+        block = gemmi.cif.read_string(data.decode("utf-8-sig")).sole_block()
+        assert mmcif_native_taxids(block) == {"Ab": 9606, "B": 9606}
+
+
+@pytest.mark.parametrize("body", [
+    b"_note.text\n;example\nloop_\n_atom_site.id\nATOM 1\n#\n_tag.name value\n;\n",
+    b"loop_\n_atom_site.group_PDB\nATOM \n#\nHETATM\n#\n",
+    b"loop_\n_atom_site.group_PDB\n_atom_site.auth_asym_id\nATOM A\nATOM \n#\nloop_test\n#\n",
+    b"loop_\n_atom_site.group_PDB\nATOM \n_entity_src_nat.entity_id 1\n#\n",
+    b"loop_\n_atom_site.group_PDB\n_atom_site.id\nATOM \xff\n#\n",
+])
+def test_ambiguous_mmcif_or_non_ascii_rows_keep_full_parser_input(body):
+    payload = b"data_test\n" + body
+    assert _without_atom_site_loop(payload) == payload
+
+
 def test_pdb_mol_id_continuations_and_missing_native_origin():
     assert pdb_native_taxids("""COMPND    MOL_ID: 1; CHAIN: A,
 COMPND   2 B; MOL_ID: 2; CHAIN: C; MOL_ID: 3; CHAIN: D;
@@ -195,6 +233,12 @@ def test_existing_new_and_reused_upload_sources_match_without_changing_facts(nam
     assert upload == {record["pdb_id"]: record}
     with pytest.raises(InputValidationError, match="INVALID_NATIVE_SOURCES"):
         prepare_native_sources(path.read_bytes() + b" ", facts)
+    if name == "1a8o.cif":
+        payload = path.read_bytes()
+        assert b"HETATM 1 " not in _without_atom_site_loop(payload)
+        changed = payload.replace(b"HETATM 1 ", b"HETATM 9 ", 1)
+        with pytest.raises(InputValidationError, match="INVALID_NATIVE_SOURCES"):
+            prepare_native_sources(changed, facts)
     for wrong in ({"source_sha256": "0"*64}, {"pdb_id": "other"}, {"taxids": {"A": True}},
                   {"taxids": {"unknown": 123}}, {"extraneous": 1}):
         with pytest.raises(InputValidationError, match="INVALID_NATIVE_SOURCES"):

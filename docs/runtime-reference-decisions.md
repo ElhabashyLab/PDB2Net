@@ -29,16 +29,19 @@ Embedded segments keep their original spelling in facts and exported evidence.
 The same assignment runs on raw and prepared structures, so the geometry
 profile is unchanged.
 
-The default SIFTS readers still accept calls
-without a selection and return the complete reference. The SIFTS and PDB
-header caches retain up to four selections each per process. When another
-batch needs different IDs, Core indexes the relevant line offsets in memory
-once per immutable reference file. It keeps file order and all header rows.
-Quoted TSVs and legacy carriage-return files use the ordinary streaming reader.
-Single-batch jobs need no index. No files are created in the reference directory.
+During normal analysis, Core reads Swiss-Prot names for accessions from SIFTS,
+embedded assignments and possible AlphaFold identifiers, including base
+accessions of isoforms. Explicit calls without a selection still return the
+complete reference. The SIFTS, PDB and Swiss-Prot readers cache up to four
+selections each per process.
 
-Swiss-Prot display names come from FASTA titles. The reader keeps the same
-identifier and description conventions without building sequence records.
+A one-batch job streams each file. For another selection in the same process,
+Core indexes line positions using compact arrays. A process-local hash finds
+candidate lines. The readers recheck each actual identifier in file order,
+so even identical hashes leave the selection unchanged. Quoted TSVs and
+legacy carriage-return files fall back to streaming. Core creates no files
+in the reference directory.
+
 BLASTP continues to use its complete database. These runtime optimizations
 do not change the search policy, reference manifest or prepared geometry.
 

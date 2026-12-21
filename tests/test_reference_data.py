@@ -238,3 +238,77 @@ def test_uniprot_name_keys_only_fold_complete_accessions(tmp_path):
     assert load_uniprot_names(str(source)) == {
         "P12345-2": "Alpha", "A0A1B2C3D4": "Beta", "other_p12345": "Other",
     }
+
+
+def test_name_selection_matches_full_lookup_across_batches(tmp_path):
+    from pdb2net.reference_data import load_uniprot_names
+
+    source = tmp_path / "names.fa"
+    source.write_bytes(b">sp|Q99999|X Other\r\nAA\r\n>p12345 First\r\nG\r\n"
+                       b">P12345-2 Isoform\r\nA\r\n>sp|P12345|LAST Last name\r\nG")
+    path = str(source)
+    assert load_uniprot_names(path, ("q99999",)) == {"Q99999": "Other"}
+    assert load_uniprot_names(path, ("p12345", "P12345-2")) == {
+        "P12345": "Last name", "P12345-2": "Isoform",
+    }
+    assert load_uniprot_names(path, ("not-present",)) == {}
+    assert load_uniprot_names(path) == {
+        "P12345": "Last name", "P12345-2": "Isoform", "Q99999": "Other",
+    }
+
+
+def test_index_candidates_are_checked_against_exact_keys(tmp_path, monkeypatch):
+    from pdb2net import reference_data
+
+    # Even if the lookup buckets coincide, preserve exact IDs and file order.
+    monkeypatch.setattr(reference_data, "hash", lambda key: 13, raising=False)
+    for reader, contents, first, second, expected in [
+        (load_sifts_segments, "1abc\tA\tP12345\n2abc\ta\tQ99999\n", "1abc", "2abc", "2abc_a"),
+        (load_pdb_fasta_headers, ">1abc_A First\nA\n>2abc_a Second\nT\n", "1abc", "2abc", "2abc_a"),
+        (reference_data.load_uniprot_names, ">P12345 First\nA\n>Q99999 Second\nG\n", "P12345", "Q99999", "Q99999"),
+    ]:
+        path = tmp_path / reader.__name__
+        path.write_text(contents)
+        assert reader(str(path), (first,))
+        assert set(reader(str(path), (second,))) == {expected}
+        assert not reader(str(path), ("no_match",))
+
+
+def test_accession_hints_and_embedded_isoforms_include_parent_name(tmp_path, monkeypatch):
+    from pdb2net import unknown_molecule_uniprot as annotation
+    from pdb2net.uniprot_matcher import _lookup_direct_uniprot_name
+
+    source = tmp_path / "sifts"
+    source.write_text("2abc\tA\tQ99999\n")
+    names = tmp_path / "names"
+    names.write_text(">P12345 Parent name\nAA\n>Q99999 Unrelated\nTT\n")
+    monkeypatch.setitem(annotation.config, "sifts_tsv_path", str(source))
+    monkeypatch.setitem(annotation.config, "uniprot_fasta_path", str(names))
+    monkeypatch.setitem(annotation.config["network_annotations"], "use_embedded_sifts", True)
+    for key in ("_sifts_loaded_path", "_uniprot_loaded_path", "uniprot_dict",
+                "pdb_to_sifts_segments", "pdb_to_uniprot"):
+        monkeypatch.setattr(annotation, key, getattr(annotation, key))
+    predicted = {"pdb_id": "AF-P12345-F1-model_v4", "atom_data": [{"chain_id": "A"}]}
+    annotation.process_molecule_info([predicted], pdb_fasta_headers={})
+    assert annotation.uniprot_dict == {"P12345": "Parent name"}
+    assert _lookup_direct_uniprot_name("P12345") == "Parent name"
+    chain = {"chain_id": "A", "uniprot_id": "P12345-2", "embedded_uniprot_status": "unique_best_mapping"}
+    annotation.process_molecule_info([{"pdb_id": "1abc", "atom_data": [chain]}], pdb_fasta_headers={})
+    assert chain["molecule_name"] == "Parent name"
+    from pdb2net.reference_data import load_uniprot_names
+
+    full = load_uniprot_names(str(names))
+    annotation.load_uniprot_fasta(str(names))
+    assert annotation.uniprot_dict is full
+    assert annotation.uniprot_dict["Q99999"] == "Unrelated"
+
+
+def test_invalid_uniprot_sequence_fails_on_every_attempt(tmp_path):
+    import pytest
+    from pdb2net.reference_data import load_uniprot_names
+
+    source = tmp_path / "invalid.fa"
+    source.write_bytes(b">P12345 Name\nA\xffT\n")
+    for selection in (("P12345",), ("Q99999",), None):
+        with pytest.raises(UnicodeDecodeError):
+            load_uniprot_names(str(source), selection)

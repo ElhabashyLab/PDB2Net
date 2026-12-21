@@ -645,6 +645,10 @@ def _direct_uniprot_accession_for_structure(structure: Dict[str, Any]) -> Option
     if molecule_type in NUCLEIC_ACID_TYPES:
         return None
 
+    return _structure_accession_hint(structure)
+
+
+def _structure_accession_hint(structure: Dict[str, Any]) -> Optional[str]:
     identity = structure.get("structure_identity")
     if isinstance(identity, dict):
         # The parser already resolved content versus filename. Do not reopen

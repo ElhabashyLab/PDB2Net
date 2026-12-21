@@ -10,7 +10,7 @@ This module:
 
 Notes
 -----
-- Chain lookups are scoped to the requested IDs. Swiss-Prot names are shared per process.
+- Chain lookups are scoped to the requested IDs. Swiss-Prot names are selected by accession.
 - The functions mutate the provided `combined_data` structure in place.
 """
 
@@ -35,7 +35,7 @@ uniprot_dict: Dict[str, str] = {}     # UniProt ID → Protein display name
 
 # --- Path-keyed lazy-loading guards ---
 _sifts_loaded_path: str | tuple[str, tuple[str, ...]] | None = None
-_uniprot_loaded_path: str | None = None
+_uniprot_loaded_path: str | tuple[str, tuple[str, ...]] | None = None
 
 
 def load_sifts_mapping(tsv_path: str, pdb_ids: tuple[str, ...] | None = None) -> None:
@@ -53,16 +53,15 @@ def load_sifts_mapping(tsv_path: str, pdb_ids: tuple[str, ...] | None = None) ->
     _sifts_loaded_path = key
 
 
-def load_uniprot_fasta(fasta_path: str) -> None:
-    """Load UniProt FASTA to map UniProt ID → protein name (once)."""
+def load_uniprot_fasta(fasta_path: str, accessions: tuple[str, ...] | None = None) -> None:
+    """Reuse a full name table or the same batch's selected names."""
     global uniprot_dict, _uniprot_loaded_path
-    if _uniprot_loaded_path == fasta_path:
+    key = fasta_path if accessions is None else (fasta_path, accessions)
+    if _uniprot_loaded_path == fasta_path or _uniprot_loaded_path == key:
         return
-
-    # Reuse the cached mapping directly. A shallow ``dict(...)`` copy keeps all
-    # strings alive and duplicates the large hash table for no functional gain.
-    uniprot_dict = load_uniprot_names(fasta_path)
-    _uniprot_loaded_path = fasta_path
+    args = (fasta_path,) if accessions is None else (fasta_path, accessions)
+    uniprot_dict = load_uniprot_names(*args)
+    _uniprot_loaded_path = key
 
 
 def load_pdb_fasta(
@@ -211,7 +210,7 @@ def process_molecule_info(
 
     This function lazy-loads:
       - SIFTS mapping (TSV)
-      - UniProt FASTA (for display names)
+      - UniProt FASTA (selected display names)
       - PDB FASTA (per-run)
 
     Parameters
@@ -225,8 +224,14 @@ def process_molecule_info(
     sifts_tsv_path = str(config.get("sifts_tsv_path") or "")
     uniprot_fasta_path = str(config.get("uniprot_fasta_path") or "")
 
+    from .uniprot_matcher import _structure_accession_hint
+
     requested: set[str] = set()
+    names: set[str] = set()
     for structure in combined_data:
+        if hint := _structure_accession_hint(structure):
+            names.add(hint)
+        names.update(str(c["uniprot_id"]) for c in structure["atom_data"] if c.get("uniprot_id"))
         requested.add(str(structure.get("pdb_id") or "").lower())
         identity = structure.get("structure_identity", {})
         if isinstance(identity, dict):
@@ -235,7 +240,9 @@ def process_molecule_info(
                     requested.add(str(identity[field]).strip().lower())
     requested_pdb_ids = tuple(sorted(requested))
     load_sifts_mapping(sifts_tsv_path, requested_pdb_ids)
-    load_uniprot_fasta(uniprot_fasta_path)
+    names.update(pdb_to_uniprot.values())
+    parents = {key.split("-", 1)[0] for key in names if "-" in key}
+    load_uniprot_fasta(uniprot_fasta_path, tuple(sorted(names | parents)))
     pdb_fasta = (
         pdb_fasta_headers
         if pdb_fasta_headers is not None

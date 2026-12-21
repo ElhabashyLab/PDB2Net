@@ -2,7 +2,7 @@
 
 The current Core 0.2.0rc6 contract is capabilities 4, CLI 3, output 3.1 and facts 1,
 including `mixed_structure_analysis`. Local Linux verification with Python 3.12
-passed 846 tests, Ruff and the installed-wheel raw/prepared check without the
+passed 850 tests, Ruff and the installed-wheel raw/prepared check without the
 Cytoscape extra. The earlier Windows results below apply to their named revision.
 
 The headless comparison against `643573f` used 1BNA, 4HHB, 6M17 and 8ALY with
@@ -11,6 +11,32 @@ three network formats. All 32 files matched byte for byte, including a repeat
 with six malformed files. Three-run median time fell from 1.77 s to 1.32 s.
 Peak RSS of the main process changed from 227 to 226 MiB. These local results
 exclude child-process memory and do not predict whole-archive throughput.
+
+## Reference memory and result equivalence
+
+A separate local comparison reused 208 prepared structures in six batches
+of up to 40, with chain and protein CX2, contact CSV, one BLAST thread,
+taxonomy and fixed reference files. Result caching was disabled. Three runs
+per version gave these medians against `0285df7`.
+
+| Measurement | Before | With selected names and compact indexes |
+| --- | ---: | ---: |
+| First 40 structures | 6.04 s | 5.83 s |
+| All 208 structures | 26.81 s | 27.18 s |
+| Peak main process RSS | 445 MiB | 214 MiB |
+| Sampled peak process tree PSS | 436 MiB | 198 MiB |
+
+The second batch pays the indexing cost once. PSS apportions shared pages
+among processes and was sampled about every 35 ms. These measurements cover
+local analysis and export. They exclude downloads and publication.
+
+Against `dcb95ab`, all 208 structures produced identical expanded facts,
+native-source records and contact streams from the original files. All 623
+CX2 and CSV outputs matched byte for byte. The comparison covered 1,084 chains,
+628,301 stored contacts, 1,796 accepted chain edges and 627,316 exported
+contact rows. The separate [lineage replay](development.md) matched the
+frozen accession and decision reason in all 4,327 contexts both with and
+without origin metadata. This verifies reproducibility on fixed inputs.
 
 ## Native Windows file I/O corrections
 

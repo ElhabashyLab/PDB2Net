@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import csv
-from collections import defaultdict
+from array import array
 from functools import lru_cache
+import os
 import re
 from typing import Dict, List, Optional
 
@@ -72,25 +73,37 @@ def load_pdb_fasta(pdb_fasta_path: str) -> Dict[str, Dict[str, str]]:
 class _ReferenceLines:
     """Avoid rescanning an immutable file for every batch of an offline export."""
 
-    def __init__(self, path: str, fasta: bool):
+    def __init__(self, path: str, kind: str):
         self.path = path
-        self.fasta = fasta
+        self.kind = kind
+        self.errors = "strict" if kind == "uniprot" else "ignore"
         self.scanned = False
         self.indexed = False
         self.offsets = None
 
     def _index(self):
-        offsets = defaultdict(list)
+        import numpy as np
+
+        # One key hash and byte offset per record. These stay in this process.
+        # Readers always compare the full identifier, including on hash collisions.
+        hashes = array("q")
         position = 0
         with open(self.path, "rb") as source:
+            offsets = array("I" if os.fstat(source.fileno()).st_size < 2**32 else "Q")
             for raw in source:
                 start = position
                 position += len(raw)
                 # The normal text/CSV reader also supports old Mac files and
                 # quoted, possibly multiline rows. Keep those on that path.
-                if b"\r" in raw.rstrip(b"\r\n") or (not self.fasta and b'"' in raw):
+                if b"\r" in raw.rstrip(b"\r\n") or (self.kind == "sifts" and b'"' in raw):
                     return None
-                if self.fasta:
+                if self.kind == "uniprot":
+                    if raw[0] != ord(">"):
+                        if not start:
+                            raise ValueError("This FASTA file does not start with a header.")
+                        continue
+                    key = _uniprot_title_key(raw[1:].decode("utf-8").rstrip())
+                elif self.kind == "pdb":
                     if raw[0] != ord(">") and raw[0] < 128:
                         continue
                     # Match the streaming reader even when it ignores an invalid prefix.
@@ -106,31 +119,38 @@ class _ReferenceLines:
                     key = raw.partition(b"\t")[0].decode("utf-8", "ignore").strip().lower()
                     if key.startswith("#") or key == "pdb":
                         key = None  # Include headers in their original order.
-                offsets[key].append(start)
-        return offsets
+                hashes.append(hash(key))
+                offsets.append(start)
+        keys = np.asarray(hashes)
+        order = keys.argsort()
+        return keys[order], np.asarray(offsets)[order]
 
     def selected(self, wanted: set[str] | None):
         # A typical one-batch job streams once and allocates no index.
         if wanted is not None and self.scanned and not self.indexed:
             self.offsets = self._index()
             self.indexed = True
-        self.scanned = True
         if wanted is None or self.offsets is None:
-            with open(self.path, encoding="utf-8", errors="ignore") as source:
+            with open(self.path, encoding="utf-8", errors=self.errors) as source:
                 yield from source
+            self.scanned = True
             return
-        positions = list(self.offsets.get(None, ()))
-        for key in wanted:
-            positions.extend(self.offsets.get(key, ()))
+        keys, offsets = self.offsets
+        wanted_hashes = {hash(key) for key in wanted}
+        if self.kind == "sifts":
+            wanted_hashes.add(hash(None))  # Keep headers.
+        positions = []
+        for key in wanted_hashes:
+            positions.extend(offsets[keys.searchsorted(key):keys.searchsorted(key, "right")])
         with open(self.path, "rb") as source:
             for offset in sorted(positions):
-                source.seek(offset)
-                yield source.readline().decode("utf-8", "ignore")
+                source.seek(int(offset))
+                yield source.readline().decode("utf-8", self.errors)
 
 
-@lru_cache(maxsize=2)
-def _reference_lines(path: str, *, fasta: bool) -> _ReferenceLines:
-    return _ReferenceLines(path, fasta)
+@lru_cache(maxsize=3)
+def _reference_lines(path: str, kind: str) -> _ReferenceLines:
+    return _ReferenceLines(path, kind)
 
 
 @lru_cache(maxsize=4)
@@ -146,7 +166,7 @@ def load_pdb_fasta_headers(
     """
     pdb_headers: Dict[str, Dict[str, str]] = {}
     wanted_ids = {value.lower() for value in pdb_ids} if pdb_ids is not None else None
-    for line in _reference_lines(pdb_fasta_path, fasta=True).selected(wanted_ids):
+    for line in _reference_lines(pdb_fasta_path, "pdb").selected(wanted_ids):
         if not line.startswith(">"):
             continue
         parsed = _split_structure_chain_token(line.split(None, 1)[0][1:])
@@ -186,7 +206,7 @@ def load_sifts_segments(
     wanted = {pdb_id.lower() for pdb_id in pdb_ids} if pdb_ids is not None else None
     segments: Dict[str, List[Dict[str, str]]] = {}
     header: list[str] | None = None
-    lines = _reference_lines(tsv_path, fasta=False).selected(wanted)
+    lines = _reference_lines(tsv_path, "sifts").selected(wanted)
     for row in csv.reader(lines, delimiter="\t"):
         if not row or len(row) < 3:
             continue
@@ -251,21 +271,27 @@ def load_sifts_mapping(tsv_path: str, pdb_ids: tuple[str, ...] | None = None) ->
     return pdb_to_uniprot
 
 
-@lru_cache(maxsize=None)
-def load_uniprot_names(fasta_path: str) -> Dict[str, str]:
-    """Load UniProt FASTA to map UniProt ID to protein display name."""
+def _uniprot_title_key(title: str) -> str:
+    record_id = title.split(None, 1)[0] if title else ""
+    fields = record_id.split("|", 2)
+    return uniprot_key(fields[1] if len(fields) > 1 else record_id)
+
+
+@lru_cache(maxsize=4)
+def load_uniprot_names(
+    fasta_path: str, accessions: tuple[str, ...] | None = None,
+) -> Dict[str, str]:
+    """Read FASTA display names for a selection or the full reference."""
+    wanted = {uniprot_key(key) for key in accessions} if accessions is not None else None
     uniprot_names: Dict[str, str] = {}
-    # Only the FASTA title is used. Do not construct sequence records for
-    # every Swiss-Prot entry. Keep the FASTA reader's ID and title conventions.
-    with open(fasta_path, encoding="utf-8") as handle:
-        for index, line in enumerate(handle):
-            if line[0] != ">":
-                if index == 0:
-                    raise ValueError("This FASTA file does not start with a header.")
-                continue
-            title = line[1:].rstrip()
-            record_id = title.split(None, 1)[0] if title else ""
-            fields = record_id.split("|", 2)
-            accession = fields[1] if len(fields) > 1 else record_id
-            uniprot_names[uniprot_key(accession)] = title.split(" ", 1)[-1]
+    lines = _reference_lines(fasta_path, "uniprot").selected(wanted)
+    for index, line in enumerate(lines):
+        if line[0] != ">":
+            if index == 0:
+                raise ValueError("This FASTA file does not start with a header.")
+            continue
+        title = line[1:].rstrip()
+        accession = _uniprot_title_key(title)
+        if wanted is None or accession in wanted:
+            uniprot_names[accession] = title.split(" ", 1)[-1]
     return uniprot_names

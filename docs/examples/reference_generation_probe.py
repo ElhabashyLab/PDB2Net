@@ -57,7 +57,7 @@ def main():
         same_process = annotate()
         assert same_process == initial == {"uniprot_id": "P12345", "name": "Name old"}
         assert reference_data.load_pdb_fasta_headers(str(fasta), ("1abc",))["1abc_A"]["info"] == header_before
-        assert reference_data.load_uniprot_names(str(names))["P12345"] == "Name old"
+        assert reference_data.load_uniprot_names(str(names), ("P12345",))["P12345"] == "Name old"
         assert uniprot_matcher._db_signature() != signature_before
         assert uniprot_matcher._cache_get("probe-key") is None
 

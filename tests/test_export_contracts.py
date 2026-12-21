@@ -211,7 +211,8 @@ def test_headless_cx2_is_deterministic_and_sorts_nodes_and_edges(tmp_path: Path)
         ]
     )
     edges = pd.DataFrame(
-        [{"source": "B", "target": "A", "interaction": "interacts_with", "all_atoms_count": 1}]
+        [{"source": "B", "target": "A", "interaction": "interacts_with", "all_atoms_count": 1},
+         {"source": "A", "target": "B", "interaction": "identity", "all_atoms_count": 0}]
     )
     positions = {"A": {"x": 0, "y": 1}, "B": {"x": 2, "y": 3}}
     first_dir = tmp_path / "first"

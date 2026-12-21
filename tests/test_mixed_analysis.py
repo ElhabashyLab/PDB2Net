@@ -16,6 +16,20 @@ from scripts.compare_cx2_outputs import compare_directories
 DATA = Path(__file__).parent / "fixtures/core_reference/structures"
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("suffix", [".ent", ".ent.gz"])
+def test_ent_reuse_obeys_raw_pdb_parser(tmp_path, settings, suffix):
+    for filename in ("4hhb.pdb", "1bna.cif"):
+        original = DATA / filename
+        facts = prepare_structure(original)
+        path = tmp_path / (original.stem + suffix)
+        data = original.read_bytes()
+        path.write_bytes(gzip.compress(data) if suffix.endswith(".gz") else data)
+        assert reusable_upload(path, facts, settings) is (original.suffix == ".pdb")
+        if original.suffix == ".pdb":
+            assert prepare_structure(path)["input_format"] == facts["input_format"]
+
+
 @pytest.fixture
 def settings(tmp_path, integration_config):
     previous = copy.deepcopy(dict(config))

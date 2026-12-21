@@ -8,6 +8,44 @@ from pdb2net import cytoscape, layout_engine
 from pdb2net.outputs import _cx2_counts
 
 
+@pytest.mark.parametrize("keep,closed", [(None, []), (2, [100, 101])])
+def test_live_limit_is_per_run_and_single_network_transfers_weights(monkeypatch, tmp_path, keep, closed):
+    from unittest.mock import Mock, call
+
+    live = Mock()
+    live.get_network_list.return_value = [f"foreign {n}" for n in range(60)]
+    live.get_visual_style_names.return_value = []
+    live.create_network_from_data_frames.side_effect = [100, 101, 102, 103, 104]
+    monkeypatch.setattr(cytoscape, "_get_py4cytoscape", lambda: live)
+    monkeypatch.setitem(cytoscape.config, "open_in_cytoscape", True)
+    monkeypatch.setitem(cytoscape.config, "keep_last_n_networks", keep)
+    for batch in (range(4), [4]):
+        with cytoscape.live_network_run():
+            for i in batch:
+                cytoscape.create_cytoscape_network(
+                    [{"chain_a": "A", "chain_b": "B", "all_atoms_count": 17}],
+                    f"Protein_Network_{i}", str(tmp_path),
+                )
+    live.get_network_list.assert_not_called()
+    assert live.delete_network.call_args_list == [call(suid) for suid in closed]
+    assert live.load_table_data.call_count == 5
+    for i, transfer in enumerate(live.load_table_data.call_args_list):
+        assert transfer.kwargs["network"] == 100 + i
+        data = json.loads((tmp_path / f"Protein_Network_{i}.cx2").read_text())
+        edges = next(block["edges"] for block in data if "edges" in block)
+        assert transfer.args[0]["all_atoms_count"].tolist() == [edges[0]["v"]["all_atoms_count"]] == [17]
+
+
+@pytest.mark.parametrize("value", [-1, 0, True, "2", 1.5])
+def test_invalid_live_limit_is_rejected(tmp_path, value):
+    from pdb2net.config_loader import ConfigError, load_config
+
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"keep_last_n_networks": value}))
+    with pytest.raises(ConfigError, match="keep_last_n_networks"):
+        load_config(explicit_file=path)
+
+
 @pytest.mark.parametrize("live_fallback", [False, True])
 def test_identity_zero_is_exported_but_zero_contact_is_not(monkeypatch, tmp_path, live_fallback):
     monkeypatch.setitem(cytoscape.config, "open_in_cytoscape", live_fallback)

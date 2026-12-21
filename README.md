@@ -133,7 +133,7 @@ configuration error.
   },
   "distance_thresholds": { "ca_radius": 12.0, "all_atoms_radius": 5.0 },
   "workers": { "parsing": "auto", "blast_threads": "auto" },
-  "keep_last_n_networks": 46,
+  "keep_last_n_networks": null,
   "export_detailed_interactions": false
 }
 ```
@@ -616,6 +616,10 @@ positions and visual mappings.
 
 **Desktop** (`open_in_cytoscape: true`)  
 PDB2Net also creates networks in **Cytoscape** via *py4cytoscape*.
+By default, `keep_last_n_networks` is `null` and every network stays open.
+A positive integer keeps the most recent N networks created by the current
+analysis open. Networks from earlier runs and other applications stay open.
+For large collections, use `--headless` to write files without opening any views.
 
 ## Citation
 

@@ -123,9 +123,14 @@ def validate_facts(value):
 
 
 def materialize_facts(value, *, use_embedded_sifts=True, native_source=None):
+    return _materialize_validated_facts(
+        validate_facts(value), use_embedded_sifts=use_embedded_sifts, native_source=native_source,
+    )
+
+
+def _materialize_validated_facts(value, *, use_embedded_sifts, native_source):
     from .native_sources import validated_taxids
     from .network_annotations import apply_embedded_annotations, embedded_annotation_counts
-    value = validate_facts(value)
     identity = value["structure_identity"]
     taxids = validated_taxids(value, native_source)
     chains = copy.deepcopy(value["chains"])

@@ -31,7 +31,7 @@ populates missing entries. See [prepared structures](prepared_structures.md).
 6. Detect interactions with SciPy `cKDTree` distance searches and optionally write detailed tables,
    using the same polymer/occupancy selection and unique atom-site pair rule.
 7. Compact completed structures to chain metadata and polymer lengths, releasing atom coordinates.
-8. Export per-PDB and combined chain/protein networks in the configured formats from the accumulated summaries.
+8. Export per-PDB and combined chain/protein networks in the configured formats from the accumulated summaries. Both combined views share the same partition of measured and identity edges.
 9. Optionally create networks in a running Cytoscape session.
 
 Raw runs exclude explicitly recognized file-content failures during the existing
@@ -54,7 +54,13 @@ ties use residue label, original residue name, atom name, altloc and coordinates
 in lexical/numeric order. Distances are compared before rounding. Without
 alternatives, counts keep the `cKDTree.count_neighbors` fast path. With
 alternatives, counting/export enumerate one partner site at a time, without a
-global atom-pair matrix or pair set. Views live only for the current structure.
+global atom-pair matrix or pair set. Raw contact measurement and detailed
+export share the same all-atom views for one structure at a time. Pair
+enumeration groups chains by model before generating candidates.
+
+Single-file runs retain a separate parser process. Local tests showed that
+parsing in the parent saved startup time but increased its peak memory on
+8ALY. The separate process releases parser allocations when it exits.
 
 Raw residue records remain available for annotation and length computation.
 Gemmi entity role and polymer type select protein/DNA/RNA contact residues;

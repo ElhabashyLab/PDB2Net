@@ -67,7 +67,7 @@ def test_repeated_external_sifts_segments_for_one_accession_remain_unique(
     mapping.write_text(
         "# PDB\tCHAIN\tSP_PRIMARY\tRES_BEG\tRES_END\tPDB_BEG\tPDB_END\tSP_BEG\tSP_END\n"
         "8aly\tE\tQ9H2K2\t4\t71\t4\t71\t867\t934\n"
-        "8aly\tE\tQ9H2K2\t99\t270\t99\t270\t962\t1133\n",
+        "8aly\tE\tq9h2k2\t99\t270\t99\t270\t962\t1133\n",
         encoding="utf-8",
     )
     load_sifts_segments.cache_clear()
@@ -228,3 +228,13 @@ def test_indexed_fasta_ignores_invalid_utf8_like_the_streaming_reader(tmp_path):
     fasta.write_bytes(b">1abc_A first\nACD\n\xff>2xyz_B second\nGG\n")
     assert load_pdb_fasta_headers(str(fasta), ("1abc",))
     assert load_pdb_fasta_headers(str(fasta), ("2xyz",)) == {"2xyz_B": {"info": "second"}}
+
+
+def test_uniprot_name_keys_only_fold_complete_accessions(tmp_path):
+    from pdb2net.reference_data import load_uniprot_names
+
+    source = tmp_path / "names.fasta"
+    source.write_text(">sp|p12345-2|ONE Alpha\nAA\n>a0a1b2c3d4 Beta\nGA\n>other_p12345 Other\nCA\n")
+    assert load_uniprot_names(str(source)) == {
+        "P12345-2": "Alpha", "A0A1B2C3D4": "Beta", "other_p12345": "Other",
+    }

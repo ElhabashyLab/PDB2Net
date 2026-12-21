@@ -117,3 +117,22 @@ def test_combined_chain_color_groups_do_not_depend_on_input_paths(tmp_path, monk
         "1ABC:A\nP12345": "pdb_00001abc",
         "2XYZ:A\nP12345": "pdb_00002xyz",
     }
+
+
+def test_both_projections_share_components_and_keep_edge_order(tmp_path, monkeypatch):
+    from pdb2net import pipeline
+    from pdb2net.outputs import create_run_output_paths
+
+    structures = [{"pdb_id": pdb, "file_path": pdb,
+                   "atom_data": [dict(chain_id=i, unique_chain_id=pdb+i, molecule_type="Protein", uniprot_id="P"+i)
+                                 for i in "ABC"]} for pdb in ("X", "Y")]
+    contacts = [dict(chain_a=a, chain_b=b, all_atoms_count=2) for a, b in [("XB","XC"), ("XA","XB")]]
+    exported = []
+    monkeypatch.setitem(pipeline.config, "open_in_cytoscape", False)
+    monkeypatch.setattr(pipeline, "create_cytoscape_network", lambda edges, *a, **k: exported.append(edges))
+    monkeypatch.setattr("pdb2net.protein_network.linked_network_groups", lambda *a: (_ for _ in ()).throw(AssertionError("recomputed")))
+    options = dict.fromkeys(pipeline.NETWORK_OUTPUT_FIELDS, True)
+    pipeline._export_network_outputs(structures, contacts, options,
+                                     create_run_output_paths(str(tmp_path)), pipeline.PipelineTimings())
+    assert exported[0] == contacts and not exported[1]
+    assert exported[2][:2] == contacts

@@ -61,14 +61,14 @@ def calculate_python_fast_layout(
     graph = nx.Graph()
     graph.add_nodes_from(node_ids)
     if edges_df is not None and len(edges_df) > 0:
-        for _, edge in edges_df.iterrows():
-            source = str(edge["source"])
-            target = str(edge["target"])
+        for edge in edges_df.itertuples(index=False):
+            source = str(edge.source)
+            target = str(edge.target)
             if source == target:
                 continue
             # Preserve the established identity-link attraction independently
             # of the exported geometric contact count (zero for identity).
-            weight = 1000.0 if edge.get("interaction") == "identity" else float(edge.get("all_atoms_count", 1.0))
+            weight = 1000.0 if getattr(edge, "interaction", None) == "identity" else float(getattr(edge, "all_atoms_count", 1.0))
             weight = 1.0 + math.log10(max(1.0, weight))
             graph.add_edge(source, target, weight=weight)
 

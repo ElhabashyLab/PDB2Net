@@ -3,6 +3,7 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -231,3 +232,96 @@ def test_goldstandard_wrapper_cannot_report_success_for_empty_comparison(tmp_pat
     )
     assert result.returncode != 0
     assert "Goldstandard status: PASS" not in result.stdout
+
+
+@pytest.mark.parametrize("invalid", [{}, None, [{"nodes": []}], [{"nodes": {}}, {"edges": []}]])
+def test_missing_aspects_are_not_valid_empty_graphs(invalid):
+    empty = [{"nodes": []}, {"edges": []}]
+    assert _compare(invalid, empty)["status"] == "FAIL"
+    assert _compare(empty, invalid)["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("invalid", [True, 1.0, "1", -1])
+@pytest.mark.parametrize("field", ["all_atoms_count", "ca_count", "ca_neighbors", "nn_count", "count"])
+def test_contact_count_type_must_be_a_nonnegative_integer(network, invalid, field):
+    _aspects(network)["edges"][0]["v"][field] = 1
+    other = copy.deepcopy(network)
+    _aspects(other)["edges"][0]["v"][field] = invalid
+    assert _compare(other, network)["status"] == "FAIL"
+
+
+def test_overlaps_keep_only_25_examples_and_total():
+    graph = [{"nodes": [{"id": n, "v": {"name": str(n)}, "x": 1.0, "y": 2.0} for n in range(20)]}, {"edges": []}]
+    result = comparison.compute_layout_metrics(comparison.extract_canonical_network(graph))
+    assert result["possible_node_overlap_count"] == 190
+    assert len(result["possible_node_overlaps"]) == 25
+
+
+def test_wrapper_reports_scientific_failure_with_relative_report_dir(network, tmp_path):
+    actual, expected = tmp_path / "actual", tmp_path / "expected"
+    for folder in (actual, expected):
+        folder.mkdir()
+        (folder / "test.cx2").write_text(json.dumps(network))
+    _aspects(network)["edges"][0]["v"]["all_atoms_count"] += 1
+    (actual / "test.cx2").write_text(json.dumps(network))
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT.with_name("run_goldstandard_check.py")),
+         "--actual", str(actual), "--expected", str(expected), "--report-dir", "reports"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 1 and "Goldstandard status: FAIL" in result.stdout
+    assert "Traceback" not in result.stderr and list((tmp_path / "reports").glob("*.json"))
+
+
+def test_separate_attributes_for_zero_ids_are_compared(network):
+    other = copy.deepcopy(network)
+    other.append({"edgeAttributes": [{"po": 0, "n": "all_atoms_count", "v": 5}]})
+    assert _compare(other, network)["status"] == "FAIL"
+    other[-1] = {"nodeAttributes": [{"po": 0, "n": "uniprot_id", "v": "Q99999"}]}
+    assert _compare(other, network)["status"] == "FAIL"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("linked", [False, True])
+def test_wrapper_uses_its_own_headless_run(tmp_path, integration_config, data_files, make_symlink, linked):
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    (inputs / "1bna.cif").write_bytes(data_files["1bna.cif"].read_bytes())
+    if linked:
+        link = tmp_path / "link"
+        make_symlink(link, inputs, target_is_directory=True)
+        inputs = link
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PDB2NET_")}
+    env["PDB2NET_CONFIG_DIR"] = str(tmp_path)
+    config = tmp_path / "config.base.json"
+    config.write_text(json.dumps(dict(integration_config, input_folder_path=str(inputs),
+                                      blast_cache_path=str(tmp_path / "cache.sqlite3"))))
+    outputs = tmp_path / "outputs"
+    other = outputs / "unrelated"
+    other.mkdir(parents=True)
+    (other / "other.cx2").write_text(json.dumps([{"nodes": []}, {"edges": []}]))
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT.with_name("run_goldstandard_check.py")),
+         "--expected", str(other), "--output-root", str(outputs), "--report-dir", str(tmp_path / "reports")],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    if linked:
+        assert result.returncode and "SYMLINK_INPUT_NOT_ALLOWED" in result.stderr + result.stdout
+        assert "Traceback" not in result.stderr
+        assert list(outputs.rglob("*.cx2")) == [other / "other.cx2"]
+        return
+    assert result.returncode == 1 and "Goldstandard status: FAIL" in result.stdout, result.stderr
+    summary, = outputs.glob("goldstandard-*/*/run_summary.json")
+    assert f"Actual: {summary.parent}" in result.stdout
+    assert list(summary.parent.rglob("*.cx2"))
+
+
+@pytest.mark.parametrize("name", ["", "child"])
+def test_wrapper_does_not_create_outputs_inside_expected(tmp_path, name):
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT.with_name("run_goldstandard_check.py")),
+         "--expected", str(tmp_path), "--output-root", str(tmp_path / name)],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode != 0 and "outside the goldstandard" in result.stderr
+    assert not list(tmp_path.iterdir())

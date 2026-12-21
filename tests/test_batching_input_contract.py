@@ -133,6 +133,15 @@ def test_batch_run_continues_after_any_child_failure(
     assert "exitcode=7" in log
 
 
+def test_skipped_file_logging_never_reparses_input(tmp_path, monkeypatch):
+    from pdb2net import file_parser
+
+    monkeypatch.setattr(file_parser, "get_structure_identity", lambda *a: pytest.fail("unexpected parse"))
+    log = tmp_path / "skipped.txt"
+    batching.append_skipped_batch_log(str(log), [str(tmp_path / "large.cif.gz")], "timeout")
+    assert log.read_text() == "large.cif.gz\ttimeout\n"
+
+
 def test_batch_run_returns_false_after_timeout(tmp_path: Path, monkeypatch) -> None:
     input_dir = _write_batch_inputs(tmp_path)
     output_dir = tmp_path / "outputs"

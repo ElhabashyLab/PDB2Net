@@ -15,9 +15,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, MutableMapping, Optional, Union
 
-from .config_loader import config, validate_sequence_search_timeout
-from .components import build_identity_edges, find_linked_components, make_component_title
-from .cytoscape import create_cytoscape_network, generate_nodes_from_atom_data
+from .config_loader import activate_config as _activate_parsing_worker, config, validate_sequence_search_timeout
+from .components import linked_network_groups, make_component_title
+from .cytoscape import create_cytoscape_network, generate_nodes_from_atom_data, live_network_run
 from .data_processor import process_structure
 from .detailed_results_exporter import (
     DetailedInteractionBudget,
@@ -27,6 +27,7 @@ from .distances import (
     DISTANCE_THRESHOLD_RULES,
     INTERACTION_FILTER_RULES,
     calculate_distances_with_ckdtree,
+    measure_structure,
     coords_cache,
     tree_cache,
 )
@@ -36,6 +37,7 @@ from .file_parser import (
     input_file_sha256,
     input_file_signature,
     is_valid_file,
+    validate_input_folder,
     parse_structure_input,
     read_validated_structure_bytes,
 )
@@ -251,52 +253,12 @@ def process_single_file(
     return processed
 
 
-def _activate_parsing_worker(config_snapshot: Mapping[str, Any]) -> None:
-    """Install the parent run's config once in a spawned parsing worker."""
-    from .config_loader import activate_config
-
-    activate_config(dict(config_snapshot))
-
-
 def discover_input_files(input_path_or_filelist: Union[str, List[str]], *, allow_empty: bool = False) -> List[str]:
     """Resolve a folder or internal file list into valid structure files."""
     if isinstance(input_path_or_filelist, list):
         return [file_path for file_path in input_path_or_filelist if is_valid_file(file_path)]
 
-    input_path = Path(input_path_or_filelist)
-    if input_path.is_symlink():
-        raise InputValidationError(
-            "SYMLINK_INPUT_NOT_ALLOWED",
-            f"Input directories must not be symbolic links: {input_path}",
-        )
-    if not input_path.exists():
-        raise InputValidationError(
-            "INPUT_PATH_NOT_FOUND",
-            f"input_folder_path does not exist: {input_path}",
-        )
-    if not input_path.is_dir():
-        raise InputValidationError(
-            "INPUT_PATH_NOT_DIRECTORY",
-            f"input_folder_path must be a directory containing PDB/mmCIF files: {input_path}",
-        )
-
-    file_paths: list[str] = []
-    with os.scandir(str(input_path)) as entries:
-        for entry in entries:
-            if entry.is_symlink() and is_valid_file(entry.path):
-                raise InputValidationError(
-                    "SYMLINK_INPUT_NOT_ALLOWED",
-                    f"Structure inputs must not be symbolic links: {entry.name}",
-                )
-            if entry.is_file(follow_symlinks=False) and is_valid_file(entry.path):
-                file_paths.append(entry.path)
-    if not file_paths and not allow_empty:
-        raise InputValidationError(
-            "NO_VALID_INPUT_FILES",
-            f"input_folder_path contains no supported .pdb, .cif, or .mmcif files: {input_path}",
-        )
-
-    return sorted(file_paths)
+    return validate_input_folder(input_path_or_filelist, allow_empty=allow_empty)
 
 
 RESOURCE_LIMIT_KEYS = RESOURCE_LIMIT_FIELDS
@@ -463,7 +425,7 @@ def _preflight_structure_identities(
                     "INPUT_CHANGED_DURING_PROCESSING",
                     f"Input file changed during identity resolution: {Path(file_path).name}.",
                 ) from exc
-            errors_by_path[file_path] = exc
+            errors_by_path[file_path] = InputValidationError(exc.code, INPUT_EXCLUSION_REASONS[exc.code])
             continue
         if input_file_signature(file_path) != expected_signature:
             raise InputValidationError(
@@ -560,7 +522,7 @@ def inspect_input_files(
                 raise
             # Preserve every original input in resource accounting. This empty
             # file will not enter identity resolution or the parsing scheduler.
-            errors_by_path[file_path] = exc
+            errors_by_path[file_path] = InputValidationError(exc.code, INPUT_EXCLUSION_REASONS[exc.code])
             expanded_size, raw_sha256 = 0, ""
         maximum_expanded = limits["max_single_input_expanded_bytes"]
         if maximum_expanded is not None and expanded_size > maximum_expanded:
@@ -709,7 +671,10 @@ def _parse_input_files(
                 except Exception as exc:
                     if errors_by_path is None:
                         raise
-                    errors_by_path[file_paths[index]] = exc
+                    # Excluded files keep diagnostics, not the traceback and its batch of parsed atoms.
+                    errors_by_path[file_paths[index]] = (
+                        InputValidationError(exc.code, INPUT_EXCLUSION_REASONS[exc.code]) if is_excludable_input_error(exc) else exc
+                    )
                     indexed_results[index] = None
 
     return [
@@ -1110,34 +1075,17 @@ def _resource_summary(
     }
 
 
-def _export_detailed_interaction_tables(
-    combined_data: List[Dict[str, Any]],
-    results: List[Dict[str, Any]],
-    distances_dir: str,
-    budget: DetailedInteractionBudget,
-) -> None:
-    """Write optional atom-level interaction CSVs."""
-    for structure_data in combined_data:
-        structure_key = str(structure_data.get("structure_identity", {}).get("key") or "")
-        chain_ids = {str(chain.get("unique_chain_id")) for chain in structure_data.get("atom_data", [])}
-        pdb_interactions = [
-            result
-            for result in results
-            if (
-                str(result.get("structure_key") or "") == structure_key
-                or (
-                    not result.get("structure_key")
-                    and result.get("chain_a") in chain_ids
-                    and result.get("chain_b") in chain_ids
-                )
-            )
-        ]
-        export_detailed_interactions(
-            structure_data,
-            pdb_interactions,
-            distances_dir,
-            budget=budget,
-        )
+def _measure_and_export_contacts(structures, distances_dir, budget, timings):
+    """Release each structure's trees before measuring the next one."""
+    results = []
+    for structure in structures:
+        start = time.time()
+        edges, views = measure_structure(structure)
+        timings.interaction += time.time() - start
+        export_detailed_interactions(structure, edges, distances_dir, budget=budget, contact_views=views)
+        results.extend(edges)
+        del views
+    return results
 
 
 def _export_chain_networks(
@@ -1147,33 +1095,29 @@ def _export_chain_networks(
 ) -> None:
     """Export chain interaction networks per PDB, including nodes-only cases."""
     include_models = str(config.get("structure_model_policy", "first")).strip().lower() == "all"
+    owners = {}
+    groups = []
     for structure in combined_data:
-        pdb_id = structure["pdb_id"]
-        structure_key = str(structure.get("structure_identity", {}).get("key") or "")
         _annotate_chain_parent_metadata(structure)
-        model_indices = sorted(
-            {int(chain.get("model_index", 1)) for chain in structure.get("atom_data", [])}
-        )
-        for model_index in model_indices:
-            model_chains = [
-                chain
-                for chain in structure.get("atom_data", [])
-                if int(chain.get("model_index", 1)) == model_index
-            ]
-            chain_ids = {str(chain.get("unique_chain_id")) for chain in model_chains}
-            model_results = [
-                entry
-                for entry in results
-                if int(entry.get("model_index", 1)) == model_index
-                and (
-                    str(entry.get("structure_key") or "") == structure_key
-                    or (
-                        not entry.get("structure_key")
-                        and entry.get("chain_a") in chain_ids
-                        and entry.get("chain_b") in chain_ids
-                    )
-                )
-            ]
+        models = {}
+        for chain in structure["atom_data"]:
+            index = int(chain.get("model_index", 1))
+            chains, edges = models.setdefault(index, ([], []))
+            chains.append(chain)
+            owners[chain["unique_chain_id"]] = (chain["_parent_structure_key"], index, edges)
+        groups.append((structure["pdb_id"], models))
+
+    # Append in input order, including for previously prepared structures.
+    for edge in results:
+        source = owners.get(edge["chain_a"])
+        target = owners.get(edge["chain_b"])
+        if source is None or target is None or source[2] is not target[2]:
+            continue
+        key, model, bucket = source
+        if int(edge.get("model_index", 1)) == model and (not edge.get("structure_key") or edge["structure_key"] == key):
+            bucket.append(edge)
+    for pdb_id, models in groups:
+        for model_index, (model_chains, model_results) in sorted(models.items()):
             nodes_data = generate_nodes_from_atom_data(model_chains, pdb_id)
             network_title = f"{CHAIN_NETWORK_TITLE}_{pdb_id}"
             if include_models:
@@ -1186,6 +1130,7 @@ def _export_chain_networks(
             )
 
 
+@live_network_run()
 def _export_network_outputs(
     combined_data: List[Dict[str, Any]],
     results: List[Dict[str, Any]],
@@ -1202,6 +1147,12 @@ def _export_network_outputs(
         _export_chain_networks(combined_data, results, output_paths.chain_dir)
         timings.networks += time.time() - start_time
 
+    groups = None
+    if network_config["combined_chain_network"] or network_config["combined_protein_network"]:
+        start_time = time.time()
+        groups = linked_network_groups(combined_data, results)
+        timings.networks += time.time() - start_time
+
     if network_config["combined_chain_network"]:
         start_time = time.time()
         skipped_outputs.extend(
@@ -1210,6 +1161,7 @@ def _export_network_outputs(
                 combined_data,
                 output_paths.combined_dir,
                 combined_graph_limits=graph_limits,
+                linked_groups=groups,
             )
         )
         timings.networks += time.time() - start_time
@@ -1225,6 +1177,7 @@ def _export_network_outputs(
                 per_pdb_output_path=output_paths.protein_dir,
                 combined_output_path=output_paths.combined_dir,
                 combined_graph_limits=graph_limits,
+                linked_groups=groups,
             )
         )
         timings.networks += time.time() - start_time
@@ -1283,48 +1236,24 @@ def _create_linked_identity_network(
     run_output_path: str,
     *,
     combined_graph_limits: Mapping[str, int | None] | None = None,
+    linked_groups=None,
 ) -> List[Dict[str, Any]]:
     """Build separate linked-identity combined networks."""
     graph_limits = normalize_combined_graph_limits(combined_graph_limits)
     skipped_outputs: List[Dict[str, Any]] = []
     logger.info("Building Linked Identity Network (bridging different PDBs)")
 
-    all_chains_flat = []
-    uniprot_groups: Dict[str, List[Dict[str, Any]]] = {}
-
+    if linked_groups is None:
+        linked_groups = linked_network_groups(combined_data, results)
+    chain_lookup = {}
     for structure in combined_data:
         _annotate_chain_parent_metadata(structure)
-
         for chain in structure["atom_data"]:
-            up_id = chain.get("uniprot_id")
-            chain["uniprot_border_color"] = _get_border_color_for_uniprot(up_id)
-            all_chains_flat.append(chain)
+            chain["uniprot_border_color"] = _get_border_color_for_uniprot(chain.get("uniprot_id"))
+            chain_lookup[chain["unique_chain_id"]] = chain
 
-            if up_id:
-                uniprot_groups.setdefault(up_id, []).append(chain)
-
-    chain_lookup = {chain["unique_chain_id"]: chain for chain in all_chains_flat}
-    chain_to_pdb = {
-        chain["unique_chain_id"]: chain.get("_parent_pdb_id", "")
-        for chain in all_chains_flat
-    }
-    uniprot_to_chain_ids = {
-        up_id: [chain["unique_chain_id"] for chain in chains]
-        for up_id, chains in uniprot_groups.items()
-    }
-
-    identity_edges = build_identity_edges(uniprot_to_chain_ids, chain_to_pdb)
-    logger.info("Added %s identity bridges between files", len(identity_edges))
-
-    if not identity_edges:
-        logger.info("No interlinked components found. Skipping Combined_Network export.")
-        return skipped_outputs
-
-    component_node_sets = find_linked_components(results, identity_edges, valid_nodes=chain_lookup.keys())
-
-    logger.info("Found %s interlinked component(s)", len(component_node_sets))
-
-    for index, component_nodes in enumerate(component_node_sets, start=1):
+    logger.info("Found %s interlinked component(s)", len(linked_groups))
+    for index, (component_nodes, final_edges) in enumerate(linked_groups, start=1):
         filtered_chains = [
             chain_lookup[node_id]
             for node_id in sorted(component_nodes)
@@ -1348,14 +1277,6 @@ def _create_linked_identity_network(
                 node["name"] = f"{node['id']}\n{up_id}"
             else:
                 node["name"] = node["id"]
-
-        final_edges = []
-        for result in results:
-            if result["chain_a"] in component_nodes and result["chain_b"] in component_nodes:
-                final_edges.append(result)
-        for edge in identity_edges:
-            if edge["chain_a"] in component_nodes and edge["chain_b"] in component_nodes:
-                final_edges.append(edge)
 
         component_uniprots = {
             chain_lookup[node_id].get("uniprot_id")
@@ -1384,7 +1305,7 @@ def _create_linked_identity_network(
         logger.info(
             "Exporting component %s/%s: %s (%s chains, %s edges)",
             index,
-            len(component_node_sets),
+            len(linked_groups),
             network_title,
             len(filtered_chains),
             len(final_edges),
@@ -1446,9 +1367,9 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
         preflight_identities = _preflight_structure_identities(file_paths, inventory, errors_by_path=file_errors)
         payloads = []
         if prepared_structures is not None:
-            from .structure_analysis import reusable_upload
+            from .structure_analysis import _reusable_validated_upload
             from .structure_facts import (MAX_REQUEST_CHAINS, MAX_REQUEST_PAIRS, geometry_profile,
-                                          materialize_facts, prepared_provenance as make_provenance, validate_facts)
+                                          _materialize_validated_facts, prepared_provenance as make_provenance, validate_facts)
             seen_prepared = set()
             uploads = dict(prepared_uploads or {})
             total_chains = total_pairs = 0
@@ -1483,7 +1404,7 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
                         raise InputValidationError("INVALID_STRUCTURE_FACTS", "Prepared upload is outside the input selection.")
                     source_index = file_paths.index(source)
                     upload_native = {}
-                    if source in file_errors or not reusable_upload(
+                    if source in file_errors or not _reusable_validated_upload(
                         source, payload, config, native_sources=upload_native,
                         expected_signature=inventory.file_signatures[source_index],
                         expected_sha256=inventory.file_sha256[source_index],
@@ -1495,7 +1416,7 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
                     if not compatible:
                         raise InputValidationError("STRUCTURE_PROFILE_UNSUPPORTED", "Prepared PDB inputs require the stored model policy and radii.")
                     extra_input_count += 1
-                materialized = materialize_facts(payload, native_source=native,
+                materialized = _materialize_validated_facts(payload, native_source=native,
                                                  use_embedded_sifts=network_annotation_config()["use_embedded_sifts"])
                 if source is not None:
                     materialized["file_path"] = source
@@ -1626,6 +1547,7 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
                         "NO_VALID_CHAINS", "No supported chains were found."
                     )
 
+            parsed_structure = None  # Release the loop's final structure before the next batch.
             batch_data = [structure for structure in batch_data if structure["file_path"] not in file_errors]
             if not batch_data:
                 continue
@@ -1640,25 +1562,18 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
             _run_blast_annotation(batch_data)
             timings.blast += time.time() - start_time
 
-            start_time = time.time()
-            batch_results = calculate_distances_with_ckdtree(batch_data)
-            timings.interaction += time.time() - start_time
-
-            if config.get("export_detailed_interactions", False):
-                if detailed_interaction_budget is None:
-                    raise RuntimeError("Detailed interaction budget was not initialized")
-                _export_detailed_interaction_tables(
-                    batch_data,
-                    batch_results,
-                    output_paths.distances_dir,
-                    detailed_interaction_budget,
+            if detailed_interaction_budget is not None:
+                batch_results = _measure_and_export_contacts(
+                    batch_data, output_paths.distances_dir, detailed_interaction_budget, timings,
                 )
+            else:
+                start_time = time.time()
+                batch_results = calculate_distances_with_ckdtree(batch_data)
+                timings.interaction += time.time() - start_time
 
             results.extend(batch_results)
             combined_data.extend(_compact_structure_summaries(batch_data))
 
-            tree_cache.clear()
-            coords_cache.clear()
             del batch_results
             del batch_data
             gc.collect()

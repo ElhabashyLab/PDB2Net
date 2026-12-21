@@ -73,6 +73,47 @@ def is_valid_file(file_path: str) -> bool:
     return _structure_extension(file_path) in ALLOWED_EXTENSIONS
 
 
+def structure_format(file_path: str) -> str:
+    """Return the parser used for a supported filename, including gzip."""
+    return "mmcif" if _structure_extension(file_path) in {".cif", ".mmcif"} else "pdb"
+
+
+def validate_input_folder(folder: str, *, allow_empty: bool = False) -> list[str]:
+    """Validate and inventory the folder-based input contract before batching."""
+    input_path = Path(folder)
+    if input_path.is_symlink():
+        raise InputValidationError(
+            "SYMLINK_INPUT_NOT_ALLOWED",
+            f"Input directories must not be symbolic links: {input_path}",
+        )
+    if not input_path.exists():
+        raise InputValidationError(
+            "INPUT_PATH_NOT_FOUND",
+            f"input_folder_path does not exist: {input_path}",
+        )
+    if not input_path.is_dir():
+        raise InputValidationError(
+            "INPUT_PATH_NOT_DIRECTORY",
+            f"input_folder_path must be a directory containing PDB/mmCIF files: {input_path}",
+        )
+    file_paths: list[str] = []
+    with os.scandir(str(input_path)) as entries:
+        for entry in entries:
+            if entry.is_symlink() and is_valid_file(entry.path):
+                raise InputValidationError(
+                    "SYMLINK_INPUT_NOT_ALLOWED",
+                    f"Structure inputs must not be symbolic links: {entry.name}",
+                )
+            if entry.is_file(follow_symlinks=False) and is_valid_file(entry.path):
+                file_paths.append(entry.path)
+    if not file_paths and not allow_empty:
+        raise InputValidationError(
+            "NO_VALID_INPUT_FILES",
+            f"input_folder_path contains no supported .pdb, .cif, or .mmcif files: {input_path}",
+        )
+    return sorted(file_paths)
+
+
 def input_file_signature(file_path: str | os.PathLike[str]) -> FileSignature:
     """Return the immutable fields used to detect symlinks and input mutation."""
     path = os.fspath(file_path)
@@ -640,11 +681,11 @@ def parse_structure_input(
             f"Structure input is not valid UTF-8 text: {Path(file_path).name}",
         ) from exc
 
-    extension = _structure_extension(file_path)
+    input_format = structure_format(file_path)
     embedded: Dict[str, Any] = {"is_enriched": False, "by_chain": {}, "counts": {}, "warnings": []}
     block = None
     try:
-        if extension in {".cif", ".mmcif"}:
+        if input_format == "mmcif":
             document = gemmi.cif.read_string(text)
             if len(document) != 1:
                 raise InputValidationError(
@@ -653,14 +694,12 @@ def parse_structure_input(
                 )
             block = document[0]
             structure = gemmi.make_structure_from_block(block)
-            input_format = "mmcif"
         else:
             structure = gemmi.read_pdb_string(text)
-            input_format = "pdb"
     except InputValidationError:
         raise
     except (RuntimeError, ValueError) as exc:
-        code = "INVALID_MMCIF_INPUT" if extension in {".cif", ".mmcif"} else "INVALID_PDB_INPUT"
+        code = "INVALID_MMCIF_INPUT" if input_format == "mmcif" else "INVALID_PDB_INPUT"
         raise InputValidationError(code, f"Cannot parse structure input: {Path(file_path).name}") from exc
 
     # Only Gemmi syntax/content failures above are file-local. Errors in our

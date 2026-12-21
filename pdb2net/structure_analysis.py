@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from datetime import datetime
 import hashlib
-from pathlib import Path
 import time
 
 from . import __version__, pipeline
@@ -13,7 +12,7 @@ from .detailed_results_exporter import DetailedInteractionBudget, export_detaile
 from .distances import chain_pairs, select_interaction
 from .file_parser import input_file_signature, read_validated_structure_bytes
 from .input_contract import InputValidationError
-from .native_sources import native_source_record, prepare_native_sources
+from .native_sources import native_source_record, _native_sources_from_verified_bytes
 from .network_annotations import network_annotation_config
 from .outputs import (
     collect_generated_outputs, collect_web_outputs, create_run_output_paths,
@@ -23,7 +22,7 @@ from .outputs import (
 from .residue_types import count_polymer_lengths
 from .structure_facts import (
     CHAIN_FIELDS, MAX_CHAINS, MAX_PAIRS, MAX_REQUEST_CHAINS, MAX_REQUEST_PAIRS,
-    STRUCTURE_FACTS_SCHEMA_VERSION, geometry_profile, materialize_facts,
+    STRUCTURE_FACTS_SCHEMA_VERSION, geometry_profile, _materialize_validated_facts,
     profile_id, prepared_provenance, validate_contacts, validate_facts,
 )
 from .uniprot_matcher import classify_molecule_type, extract_sequence_from_parsed_data
@@ -37,9 +36,15 @@ def reusable_upload(source, facts, config, *, expected_signature=None, expected_
     warning-free facts and the stored geometry profile permit replacement.
     Other uploads simply retain the ordinary raw analysis path.
     """
-    from .file_parser import extract_structure_identity_from_filename
+    return _reusable_validated_upload(
+        source, validate_facts(facts), config, expected_signature=expected_signature,
+        expected_sha256=expected_sha256, native_sources=native_sources,
+    )
 
-    validate_facts(facts)
+
+def _reusable_validated_upload(source, facts, config, *, expected_signature, expected_sha256, native_sources):
+    from .file_parser import extract_structure_identity_from_filename, structure_format
+
     profile = geometry_profile()
     if (config.get("structure_model_policy", "first") != "first"
             or any(config["distance_thresholds"][key] != profile[key]
@@ -49,9 +54,7 @@ def reusable_upload(source, facts, config, *, expected_signature=None, expected_
     identity = extract_structure_identity_from_filename(source)
     if identity is None or identity.as_dict() != facts["structure_identity"]:
         return False
-    filename = Path(source).name.lower().removesuffix(".gz")
-    input_format = "pdb" if filename.endswith(".pdb") else "mmcif"
-    if input_format != facts["input_format"]:
+    if structure_format(source) != facts["input_format"]:
         return False
     signature = input_file_signature(source)
     if expected_signature is not None and signature != expected_signature:
@@ -60,14 +63,16 @@ def reusable_upload(source, facts, config, *, expected_signature=None, expected_
     maximum = limits.get("max_single_input_bytes")
     if maximum is not None and signature[2] > maximum:
         raise InputValidationError("INPUT_FILE_BYTES_LIMIT_EXCEEDED", "Upload exceeds its byte limit.")
-    payload, expanded = read_validated_structure_bytes(
+    payload, expanded, digest = read_validated_structure_bytes(
         source, expected_signature=expected_signature or signature, expected_sha256=expected_sha256,
-        maximum_expanded_bytes=limits.get("max_single_input_expanded_bytes"),
+        maximum_expanded_bytes=limits.get("max_single_input_expanded_bytes"), include_sha256=True,
     )
-    if expanded != facts["source_expanded_bytes"] or hashlib.sha256(payload).hexdigest() != facts["source_sha256"]:
+    if source.lower().endswith(".gz"):
+        digest = hashlib.sha256(payload).hexdigest()
+    if expanded != facts["source_expanded_bytes"] or digest != facts["source_sha256"]:
         return False
     if native_sources is not None:
-        native_sources[identity.canonical_id] = prepare_native_sources(payload, facts)
+        native_sources[identity.canonical_id] = _native_sources_from_verified_bytes(payload, facts)
     return True
 
 
@@ -228,7 +233,7 @@ def analyze_prepared(structures, config, output_paths=None, contact_sources=None
             if limits["max_input_files"] is not None and len(seen) > limits["max_input_files"]:
                 raise InputValidationError("INPUT_FILE_COUNT_LIMIT_EXCEEDED", "Too many prepared inputs.")
             payloads.append(payload)
-            materialized.append(materialize_facts(
+            materialized.append(_materialize_validated_facts(
                 payload, use_embedded_sifts=annotation_config["use_embedded_sifts"],
                 native_source=(native_sources or {}).get(identity),
             ))

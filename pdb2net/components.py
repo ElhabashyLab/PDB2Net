@@ -127,6 +127,31 @@ def find_linked_components(
     return components
 
 
+def linked_network_groups(structures, interactions):
+    """Partition measured and identity edges once for both network projections."""
+    owners = {}
+    proteins = {}
+    for structure in structures:
+        pdb = structure["pdb_id"]
+        for chain in structure["atom_data"]:
+            uid = str(chain.get("unique_chain_id") or f"{pdb}:{chain['chain_id']}")
+            owners[uid] = pdb
+            if chain.get("uniprot_id"):
+                proteins.setdefault(chain["uniprot_id"], []).append(uid)
+    identities = build_identity_edges(proteins, owners)
+    if not identities:
+        return []
+    components = find_linked_components(interactions, identities, valid_nodes=owners)
+    groups = [(nodes, []) for nodes in components]
+    by_node = {uid: edges for nodes, edges in groups for uid in nodes}
+    for source in (interactions, identities):
+        for edge in source:
+            edges = by_node.get(edge["chain_a"])
+            if edges is not None and by_node.get(edge["chain_b"]) is edges:
+                edges.append(edge)
+    return groups
+
+
 def edge_tuple(edge: Mapping[str, Any]) -> Tuple[str, str]:
     """Return the chain-pair tuple for an edge-like mapping."""
     return str(edge.get("chain_a", "")), str(edge.get("chain_b", ""))

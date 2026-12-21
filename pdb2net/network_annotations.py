@@ -12,10 +12,10 @@ import gemmi
 
 from .config_loader import config
 from .input_contract import InputValidationError
-from .reference_data import is_uniprot_accession
+from .reference_data import is_uniprot_accession, uniprot_key
 
 ANNOTATION_DATABASES = ("uniprot", "pfam", "cath", "scop2")
-ANNOTATION_PIPELINE_VERSION = "pdb2net-sifts-fasta-search-annotations-v6"
+ANNOTATION_PIPELINE_VERSION = "pdb2net-sifts-fasta-search-annotations-v7"
 NETWORK_ANNOTATION_RULES = {
     "use_embedded_sifts": {"type": "boolean", "default": True},
     "tooltip_fields": {
@@ -392,7 +392,7 @@ def apply_embedded_annotations(
         chain["embedded_annotation_source"] = "wwpdb_nextgen"
 
         best_accessions = sorted({
-            str(segment.get("accession"))
+            uniprot_key(str(segment.get("accession")))
             for segment in annotations.get("uniprot", [])
             if segment.get("best_mapping") and segment.get("accession")
         })
@@ -464,6 +464,8 @@ def annotation_node_metadata(
     """Build tooltip lines and deterministic node attributes for selected DBs."""
     selected = network_annotation_config(annotation_config)
     maximum = selected["max_tooltip_segments_per_database"]
+    if uniprot_accession:
+        uniprot_accession = uniprot_key(uniprot_accession)
     metadata: dict[str, Any] = {"tooltip_lines": [], "annotation_truncated": False}
     node_annotation_bytes = 0
     for database in selected["tooltip_fields"]:
@@ -479,7 +481,7 @@ def annotation_node_metadata(
                 if not isinstance(segment, Mapping):
                     continue
                 if database == "uniprot" and uniprot_accession:
-                    if str(segment.get("accession") or "") != uniprot_accession:
+                    if uniprot_key(str(segment.get("accession") or "")) != uniprot_accession:
                         continue
                 segments.append(segment)
         unique = _deduplicate_segments(segments)
@@ -496,25 +498,16 @@ def annotation_node_metadata(
             )
             metadata["annotation_truncated"] = True
 
-        included: list[dict[str, Any]] = []
-        encoded = "[]"
+        included: list[str] = []
+        encoded_bytes = 2  # Array brackets, then commas between entries.
         for segment in unique:
-            candidate = included + [dict(segment)]
-            candidate_encoded = json.dumps(
-                candidate,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False,
-            )
-            candidate_bytes = len(candidate_encoded.encode("utf-8"))
-            if candidate_bytes > MAX_ANNOTATION_BYTES_PER_DATABASE:
+            item = json.dumps(segment, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            size = encoded_bytes + len(item.encode("utf-8")) + bool(included)
+            if size > MAX_ANNOTATION_BYTES_PER_DATABASE or node_annotation_bytes + size > MAX_ANNOTATION_BYTES_PER_NODE:
                 break
-            if node_annotation_bytes + candidate_bytes > MAX_ANNOTATION_BYTES_PER_NODE:
-                break
-            included = candidate
-            encoded = candidate_encoded
-        encoded_bytes = len(encoded.encode("utf-8"))
+            included.append(item)
+            encoded_bytes = size
+        encoded = "[" + ",".join(included) + "]"
         raw_truncated = len(included) < len(unique)
         if raw_truncated:
             metadata["annotation_truncated"] = True

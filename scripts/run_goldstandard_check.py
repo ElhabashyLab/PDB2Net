@@ -1,7 +1,7 @@
 """Run a small headless regression check against a CX2 goldstandard.
 
-The script can either run the configured PDB2Net pipeline and compare the newest
-output folder, or compare an already existing output folder. It delegates the
+The script can either run the configured PDB2Net pipeline in a fresh directory
+and compare its output, or compare an already existing output folder. It delegates the
 semantic CX2 comparison to scripts/compare_cx2_outputs.py.
 """
 
@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import tempfile
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -25,32 +26,29 @@ def _load_output_root() -> Path:
     return Path(str(config["output_path"])).expanduser()
 
 
-def _timestamped_dirs(output_root: Path) -> list[Path]:
-    if not output_root.exists():
-        return []
-    dirs = [path for path in output_root.iterdir() if path.is_dir()]
-    return sorted(dirs, key=lambda path: path.stat().st_mtime, reverse=True)
+def _run_pipeline(output_root: Path) -> Path:
+    from pdb2net.config_loader import config
 
-
-def _run_pipeline() -> None:
-    subprocess.run([sys.executable, "-m", "pdb2net.main"], cwd=ROOT, check=True)
-
-
-def _find_new_output(output_root: Path, started_at: float) -> Path:
-    candidates = [
-        path
-        for path in _timestamped_dirs(output_root)
-        if path.stat().st_mtime >= started_at - 1.0
-    ]
-    if not candidates:
-        raise SystemExit(f"No new output directory found in {output_root}")
-    return candidates[0]
+    inputs = Path(config["input_folder_path"]).expanduser()
+    output_root.mkdir(parents=True, exist_ok=True)
+    dedicated = Path(tempfile.mkdtemp(prefix="goldstandard-", dir=output_root))
+    result = subprocess.run(
+        [sys.executable, "-m", "pdb2net", "run", "--headless",
+         "--input-dir", str(inputs), "--output-dir", str(dedicated)],
+        check=False,
+    )
+    if result.returncode:
+        raise SystemExit(result.returncode)
+    summaries = list(dedicated.glob("*/run_summary.json"))
+    if len(summaries) != 1:
+        raise SystemExit("Expected one completed analysis in the new output folder.")
+    return summaries[0].parent
 
 
 def _compare(actual: Path, expected: Path, markdown_out: Path, json_out: Path, overlap_threshold: float) -> dict[str, Any]:
     markdown_out.parent.mkdir(parents=True, exist_ok=True)
     json_out.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
+    result = subprocess.run(
         [
             sys.executable,
             str(ROOT / "scripts" / "compare_cx2_outputs.py"),
@@ -67,8 +65,10 @@ def _compare(actual: Path, expected: Path, markdown_out: Path, json_out: Path, o
             str(json_out),
         ],
         cwd=ROOT,
-        check=True,
+        check=False,
     )
+    if result.returncode not in (0, 1) or not json_out.is_file():
+        raise SystemExit(result.returncode or 2)
     with json_out.open("r", encoding="utf-8") as handle:
         return json.load(handle)
 
@@ -94,14 +94,15 @@ def main() -> int:
         actual = args.actual.expanduser().resolve()
     else:
         output_root = (args.output_root.expanduser() if args.output_root else _load_output_root()).resolve()
-        started_at = datetime.now().timestamp()
-        _run_pipeline()
-        actual = _find_new_output(output_root, started_at)
+        if output_root.is_relative_to(expected):
+            raise SystemExit("The output root must be outside the goldstandard directory.")
+        actual = _run_pipeline(output_root)
 
     if not actual.exists():
         raise SystemExit(f"Actual output directory does not exist: {actual}")
 
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    args.report_dir = args.report_dir.expanduser().resolve()
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     markdown_out = args.report_dir / f"goldstandard_compare_{stamp}.md"
     json_out = args.report_dir / f"goldstandard_compare_{stamp}.json"
     report = _compare(actual, expected, markdown_out, json_out, args.overlap_threshold)

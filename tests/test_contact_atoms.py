@@ -322,3 +322,27 @@ def test_dense_candidates_share_existing_keys_and_preserve_budget(monkeypatch):
         assert len(list(unique_contacts(a, b, 5.))) == 50
         with pytest.raises(InputValidationError, match="DETAILED_INTERACTION_ROW_LIMIT_EXCEEDED"):
             list(unique_contacts(a, b, 5., budget=DetailedInteractionBudget(max_rows=0)))
+
+
+def test_isolated_chain_still_checks_nonfinite_coordinates():
+    a = chain(residue(1, [("CB", float("nan"), "", 1)]))
+    a.update(chain_id="A", unique_chain_id="TST:A", molecule_type="Protein")
+    with pytest.raises(ValueError):
+        distances.calculate_distances_with_ckdtree([{"file_path": "test", "atom_data": [a]}])
+
+
+def test_raw_table_reuses_measured_views(tmp_path, monkeypatch):
+    from pdb2net import detailed_results_exporter as exporter
+
+    chains = []
+    for name in "AB":
+        item = chain(residue(1, [("P", 1, "", 1)], name="DA", kind="Dna"))
+        item.update(chain_id=name, unique_chain_id=f"TST:{name}", molecule_type="DNA")
+        chains.append(item)
+    monkeypatch.setattr(exporter, "ContactView", lambda *args: pytest.fail("rebuilt contact index"))
+    edges = pipeline._measure_and_export_contacts(
+        [{"pdb_id": "TST", "file_path": "test", "atom_data": chains}],
+        tmp_path, DetailedInteractionBudget(), pipeline.PipelineTimings(),
+    )
+    assert edges[0]["all_atoms_count"] == 1
+    assert len((tmp_path / "TST_detailed_interactions.csv").read_text().splitlines()) == 2

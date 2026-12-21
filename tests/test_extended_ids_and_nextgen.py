@@ -591,3 +591,29 @@ def test_raw_annotation_node_budget_accepts_exact_limit_and_truncates_one_byte_b
     assert no_empty_overflow["annotation_pfam_included"] == 1
     assert no_empty_overflow["annotation_cath_included"] == 0
     assert "annotation_cath" not in no_empty_overflow
+
+
+def test_embedded_accession_spelling_only_affects_evidence(tmp_path, monkeypatch):
+    source = tmp_path / "pdb_00001abc_xyz-enrich.cif"
+    source.write_text(_enriched_mmcif(multiple_best_uniprot=True).replace("Q99999", "p12345"))
+    monkeypatch.setitem(config["network_annotations"], "use_embedded_sifts", True)
+    monkeypatch.setitem(config["network_annotations"], "tooltip_fields", ["uniprot"])
+    facts = prepare_structure(source)
+    raw = json.dumps(facts, sort_keys=True)
+    for result in (process_single_file(str(source)), materialize_facts(facts)):
+        chain = result["atom_data"][0]
+        assert chain["embedded_uniprot_status"] == "unique_best_mapping"
+        assert chain["uniprot_id"] == chain["matched_id"] == "P12345"
+        metadata = annotation_node_metadata([chain], uniprot_accession="P12345")
+        assert sorted(s["accession"] for s in json.loads(metadata["annotation_uniprot"])) == ["P12345", "p12345"]
+    assert json.dumps(facts, sort_keys=True) == raw
+
+
+def test_accession_lookup_keeps_chain_case_and_isoform():
+    chains = [{"chain_id": "A"}, {"chain_id": "a"}]
+    by_chain = {
+        "A": {"uniprot": [{"accession": "p12345-2", "best_mapping": True}]},
+        "a": {"uniprot": [{"accession": "P12345-3", "best_mapping": True}]},
+    }
+    apply_embedded_annotations(chains, {"by_chain": by_chain}, use_embedded_sifts=True)
+    assert [chain["uniprot_id"] for chain in chains] == ["P12345-2", "P12345-3"]

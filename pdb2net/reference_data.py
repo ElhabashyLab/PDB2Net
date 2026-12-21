@@ -170,6 +170,14 @@ def is_uniprot_accession(value: object) -> bool:
     return _UNIPROT_ACCESSION_RE.fullmatch(str(value or "").strip().upper()) is not None
 
 
+def uniprot_key(accession: str) -> str:
+    """Fold only complete UniProt accessions for lookup, preserving isoform suffixes."""
+    if accession.isupper() or not accession.isascii():
+        return accession
+    upper = accession.upper()
+    return upper if _UNIPROT_ACCESSION_RE.fullmatch(upper) else accession
+
+
 @lru_cache(maxsize=4)
 def load_sifts_segments(
     tsv_path: str, pdb_ids: tuple[str, ...] | None = None,
@@ -193,7 +201,7 @@ def load_sifts_segments(
             continue
         cleaned = [value.strip() for value in row]
         chain = cleaned[1]
-        uniprot_id = cleaned[2].upper()
+        uniprot_id = uniprot_key(cleaned[2])
         if not pdb_id or not chain or not is_uniprot_accession(uniprot_id):
             continue
         key = f"{pdb_id}_{chain}"
@@ -259,5 +267,5 @@ def load_uniprot_names(fasta_path: str) -> Dict[str, str]:
             record_id = title.split(None, 1)[0] if title else ""
             fields = record_id.split("|", 2)
             accession = fields[1] if len(fields) > 1 else record_id
-            uniprot_names[accession] = title.split(" ", 1)[-1]
+            uniprot_names[uniprot_key(accession)] = title.split(" ", 1)[-1]
     return uniprot_names

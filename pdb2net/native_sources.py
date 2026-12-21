@@ -96,6 +96,10 @@ def prepare_native_sources(payload: bytes, facts: dict) -> dict:
     validate_facts(facts)
     if len(payload) != facts["source_expanded_bytes"] or hashlib.sha256(payload).hexdigest() != facts["source_sha256"]:
         raise InputValidationError("INVALID_NATIVE_SOURCES", "Native source bytes do not match prepared facts.")
+    return _native_sources_from_verified_bytes(payload, facts)
+
+
+def _native_sources_from_verified_bytes(payload: bytes, facts: dict) -> dict:
     text = payload.decode("utf-8-sig")
     if facts["input_format"] == "mmcif":
         taxids = mmcif_native_taxids(gemmi.cif.read_string(text).sole_block())

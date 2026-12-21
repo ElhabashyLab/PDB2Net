@@ -35,15 +35,12 @@ SCIENTIFIC_NODE_FIELDS = frozenset(ANNOTATION_FIELDS) | {
     "embedded_uniprot_accessions",
 }
 
+CONTACT_COUNTS = ("all_atoms_count", "ca_count", "ca_neighbors", "nn_count", "count")
 EDGE_VALUE_FIELDS = [
     "interaction",
     "interaction_type",
     "weight",
-    "all_atoms_count",
-    "ca_count",
-    "ca_neighbors",
-    "nn_count",
-    "count",
+    *CONTACT_COUNTS,
     "model_index",
     "structure_key",
 ]
@@ -178,12 +175,8 @@ def _apply_attribute_aspect(
     for record in records:
         if not isinstance(record, dict):
             continue
-        owner = (
-            record.get("po")
-            or record.get("propertyOf")
-            or record.get("id")
-            or record.get("@id")
-        )
+        owner = next((record[key] for key in ("po", "propertyOf", "id", "@id")
+                      if record.get(key) is not None), None)
         name = record.get("n") or record.get("name")
         if owner is None or name is None:
             continue
@@ -371,6 +364,10 @@ def extract_canonical_network(cx2_data: Any) -> dict[str, Any]:
     """Extract a canonical semantic representation from CX2 JSON data."""
     aspects = _as_aspect_map(cx2_data)
     validation_errors: list[str] = []
+    blocks = cx2_data if isinstance(cx2_data, list) else [cx2_data]
+    for name in ("nodes", "edges"):
+        if name not in aspects or any(isinstance(b, dict) and name in b and not isinstance(b[name], list) for b in blocks):
+            validation_errors.append(f"Missing or invalid {name} list")
 
     node_attrs_by_raw_id: dict[str, dict[str, Any]] = {}
     edge_attrs_by_raw_id: dict[str, dict[str, Any]] = {}
@@ -463,6 +460,9 @@ def extract_canonical_network(cx2_data: Any) -> dict[str, Any]:
             continue
         source = raw_to_stable[str(source_raw)]
         target = raw_to_stable[str(target_raw)]
+        for field in CONTACT_COUNTS:
+            if field in attrs and (type(attrs[field]) is not int or attrs[field] < 0):
+                validation_errors.append(f"Edge {raw_id!r} has an invalid {field} contact count")
         interaction = _edge_interaction(attrs)
         a, b = sorted([source, target])
         key = f"{a} -- {b} [{interaction}]"
@@ -540,6 +540,7 @@ def compute_layout_metrics(canonical_network: dict[str, Any], overlap_threshold:
         }
 
     min_distance = None
+    overlap_count = 0
     overlap_pairs: list[dict[str, Any]] = []
     positioned = sorted(positions.items())
     for i, (left_id, left) in enumerate(positioned):
@@ -548,6 +549,9 @@ def compute_layout_metrics(canonical_network: dict[str, Any], overlap_threshold:
             if min_distance is None or distance < min_distance:
                 min_distance = distance
             if distance < overlap_threshold:
+                overlap_count += 1
+                if len(overlap_pairs) >= 25:
+                    continue
                 overlap_pairs.append({
                     "source": left_id,
                     "target": right_id,
@@ -562,8 +566,8 @@ def compute_layout_metrics(canonical_network: dict[str, Any], overlap_threshold:
         "bounding_box": bbox,
         "minimum_node_distance": round(min_distance, 3) if min_distance is not None else None,
         "overlap_threshold": overlap_threshold,
-        "possible_node_overlap_count": len(overlap_pairs),
-        "possible_node_overlaps": overlap_pairs[:25],
+        "possible_node_overlap_count": overlap_count,
+        "possible_node_overlaps": overlap_pairs,
     }
 
 

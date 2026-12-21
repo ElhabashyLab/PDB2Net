@@ -27,7 +27,7 @@ from __future__ import annotations
 from os.path import basename
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
-from .components import build_identity_edges, find_linked_components, make_component_title
+from .components import linked_network_groups, make_component_title
 from .cytoscape import create_cytoscape_network
 from .graph_limits import combined_graph_skip, normalize_combined_graph_limits
 from .network_annotations import annotation_node_metadata
@@ -46,6 +46,7 @@ def create_protein_network(
     per_pdb_output_path: Optional[str] = None,
     combined_output_path: Optional[str] = None,
     combined_graph_limits: Mapping[str, Any] | None = None,
+    linked_groups=None,
 ) -> List[Dict[str, Any]]:
     """Create protein-level networks (per PDB and/or combined).
 
@@ -133,7 +134,7 @@ def create_protein_network(
                 return str(name)
         return up_id
 
-    def protein_tooltip(up_id: str, pdb_scope: Optional[str], source_uids: List[str]) -> str:
+    def protein_tooltip(up_id, pdb_scope, source_uids, annotation_metadata) -> str:
         lines = [protein_name(up_id, source_uids)]
         lines.append("Type: Protein")
         lines.append(f"UniProt: {up_id}")
@@ -161,7 +162,6 @@ def create_protein_network(
             if source_files:
                 lines.append(f"Source files: {', '.join(source_files)}")
 
-        annotation_metadata = protein_annotation_metadata(up_id, source_uids)
         lines.extend(annotation_metadata.get("tooltip_lines", []))
 
         return "\n".join(lines)
@@ -173,7 +173,7 @@ def create_protein_network(
         ]
         return annotation_node_metadata(records, uniprot_accession=up_id)
 
-    def na_tooltip(na_uid: str) -> str:
+    def na_tooltip(na_uid: str, annotation_metadata) -> str:
         info = chain_info.get(na_uid, {})
         name = info.get("molecule_name", "Unknown")
         mtype = info.get("molecule_type", "Unknown")
@@ -189,7 +189,7 @@ def create_protein_network(
             lines.append(f"Length: {nt_len} nt")
         if pdb_id:
             lines.append(f"PDB: {pdb_id}:{chain_id}")
-        lines.extend(annotation_node_metadata([info]).get("tooltip_lines", []))
+        lines.extend(annotation_metadata["tooltip_lines"])
         return "\n".join(lines)
 
     # --- Aggregate edges ---
@@ -199,7 +199,7 @@ def create_protein_network(
     na_edges_by_pdb: Dict[str, Dict[Tuple[str, str], int]] = {}
     na_nodes_by_pdb: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
-    for entry in results:
+    for entry in results if make_per_pdb else ():
         cnt = entry.get("all_atoms_count", 0)
         if cnt <= 0:
             continue
@@ -231,6 +231,7 @@ def create_protein_network(
         if up and na_uid:
             na_nodes_by_pdb.setdefault(pdb_id, {})
             if na_uid not in na_nodes_by_pdb[pdb_id]:
+                annotation_metadata = annotation_node_metadata([chain_info[na_uid]])
                 na_nodes_by_pdb[pdb_id][na_uid] = {
                     "id": na_uid,
                     "name": na_uid,
@@ -244,9 +245,8 @@ def create_protein_network(
                     "nt_len": chain_info.get(na_uid, {}).get("nt_len", 0),
                     "uniprot_id": "",
                     "node_kind": "nucleic_acid",
-                    "tooltip": na_tooltip(na_uid),
+                    "tooltip": na_tooltip(na_uid, annotation_metadata),
                 }
-                annotation_metadata = annotation_node_metadata([chain_info.get(na_uid, {})])
                 annotation_metadata.pop("tooltip_lines", None)
                 for key, value in annotation_metadata.items():
                     if key.startswith("annotation_"):
@@ -276,6 +276,7 @@ def create_protein_network(
             display_name = up
             if pdb_scope is None and len(pdbs) > 1:
                 display_name = f"{up}\n{len(pdbs)} PDBs"
+            annotation_metadata = protein_annotation_metadata(up, source_uids)
             nodes.append({
                 "id": up,
                 "name": display_name,
@@ -287,9 +288,8 @@ def create_protein_network(
                 "source_chains": ", ".join(source_chains),
                 "source_files": ", ".join(source_files),
                 "molecule_name": protein_name(up, source_uids),
-                "tooltip": protein_tooltip(up, pdb_scope, source_uids),
+                "tooltip": protein_tooltip(up, pdb_scope, source_uids, annotation_metadata),
             })
-            annotation_metadata = protein_annotation_metadata(up, source_uids)
             annotation_metadata.pop("tooltip_lines", None)
             for key, value in annotation_metadata.items():
                 if key.startswith("annotation_"):
@@ -341,27 +341,10 @@ def create_protein_network(
             COMBINED_PROTEIN_NETWORK_TITLE, component_uniprots
         )
 
-    def find_interlinked_chain_components() -> List[Set[str]]:
-        """Return chain components connected by interactions plus cross-PDB UniProt identity."""
-        uniprot_to_chain_ids: Dict[str, Set[str]] = {}
-        chain_to_pdb: Dict[str, str] = {}
-        valid_nodes = set(chain_info.keys())
-
-        for up_id, pdb_ids in uniprot_to_pdb_ids.items():
-            for pdb_id in pdb_ids:
-                for uid in uniprot_pdb_to_uids.get((up_id, pdb_id), set()):
-                    if uid in chain_info:
-                        uniprot_to_chain_ids.setdefault(up_id, set()).add(uid)
-                        chain_to_pdb[uid] = pdb_id
-
-        identity_edges = build_identity_edges(uniprot_to_chain_ids, chain_to_pdb)
-        return find_linked_components(results, identity_edges, valid_nodes=valid_nodes)
-
-    # --- Combined protein networks: same interlinked components as combined chain networks ---
     if make_combined:
-        component_node_sets = find_interlinked_chain_components()
-
-        for component_nodes in component_node_sets:
+        if linked_groups is None:
+            linked_groups = linked_network_groups(combined_data, results)
+        for component_nodes, component_edges in linked_groups:
             component_uniprots = {
                 chain_to_uniprot[node]
                 for node in component_nodes
@@ -371,10 +354,8 @@ def create_protein_network(
                 continue
 
             component_edges_by_pair: Dict[Tuple[str, str], int] = {}
-            for entry in results:
+            for entry in component_edges:
                 a, b = entry["chain_a"], entry["chain_b"]
-                if a not in component_nodes or b not in component_nodes:
-                    continue
 
                 cnt = entry.get("all_atoms_count", 0)
                 if cnt <= 0:

@@ -445,6 +445,13 @@ def test_real_file_through_public_cli(filename, tmp_path, data_files, reference_
     assert sorted((a.split(":")[-1], b.split(":")[-1], json.loads(v)["all_atoms_count"])
                   for a, b, v in edges) == sorted((*row["chains"], row["all_atoms_count"])
                                                  for row in reference_expected["networks"][filename] if row["accepted"])
+    # Reuse this CLI run for the fixed, independently checked polymer lengths.
+    if filename in ("1ehz.cif", "170d.cif"):
+        assert sorted(n["nt_len"] for n in nodes) == ([76] if filename == "1ehz.cif" else [12, 12])
+    if filename == "6m17.cif":
+        lengths = {n["name"].split(":")[-1]: n["aa_len"] for n in nodes}
+        assert lengths.keys() == {"A", "B", "C", "D", "E", "F"}
+        assert (lengths["A"], lengths["C"]) == (605, 605)
     assert_protein_export(tmp_path / "run", summary, expected, reference_expected["networks"][filename])
     if source == data_files[NEXTGEN_NAME]:
         assert summary["structure_inputs"][0]["kind"] == "nextgen_enriched_mmcif"
@@ -753,22 +760,6 @@ def test_pure_dna_csv_matches_every_independent_atom_pair(tmp_path, data_files):
         observed[a, b] = float(row["Distance"])
     assert observed.keys() == expected.keys()
     assert observed == {pair: round(distance, 2) for pair, distance in expected.items()}
-
-
-@pytest.mark.parametrize(("filename", "lengths"), [("1ehz.cif", [76]), ("170d.cif", [12, 12])])
-def test_modified_nucleotide_lengths_include_all_observed_polymer_residues(filename, lengths, tmp_path, data_files):
-    summary = run(tmp_path / "length", [data_files[filename]])
-    nodes, _ = chain_export(tmp_path / "length", summary)
-    actual = sorted(n["nt_len"] for n in nodes)
-    assert actual == lengths
-
-
-def test_nonpolymer_amino_acids_do_not_inflate_protein_length(tmp_path, data_files):
-    summary = run(tmp_path / "length", [data_files["6m17.cif"]])
-    nodes, _ = chain_export(tmp_path / "length", summary)
-    actual = {n["name"].split(":")[-1]: n["aa_len"] for n in nodes}
-    assert actual.keys() == {"A", "B", "C", "D", "E", "F"}
-    assert (actual["A"], actual["C"]) == (605, 605)
 
 
 def prepared_run(case, raw):

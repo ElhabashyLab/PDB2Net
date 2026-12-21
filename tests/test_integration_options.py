@@ -23,8 +23,8 @@ def invoke(*args, env=None):
 def test_default_real_suite_collects_without_external_options(options):
     result = invoke("tests/integration", "--collect-only", "-q", *options)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "test_real_file_through_public_cli[1ehz.cif]" in result.stdout
-    assert "test_modified_nucleotide_lengths" in result.stdout
+    for name in ("1ehz.cif", "170d.cif", "6m17.cif"):
+        assert f"test_real_file_through_public_cli[{name}]" in result.stdout
 
 
 @pytest.mark.parametrize(("options", "message"), [

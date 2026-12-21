@@ -63,6 +63,6 @@
     "assign_uniprot_id": "never"
   },
   "blast_cache_path": "",
-  "keep_last_n_networks": 46,
+  "keep_last_n_networks": null,
   "export_detailed_interactions": false
 }

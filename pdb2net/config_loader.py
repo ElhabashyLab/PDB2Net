@@ -310,6 +310,12 @@ def _postprocess(cfg: Dict[str, Any], os_key: str) -> None:
         if _is_headless_linux() or _is_container():
             cfg["open_in_cytoscape"] = False
 
+    elif not isinstance(cfg["open_in_cytoscape"], bool):
+        raise ConfigError("open_in_cytoscape must be true or false.")
+    keep = cfg.get("keep_last_n_networks")
+    if keep is not None and (type(keep) is not int or keep < 1):
+        raise ConfigError("keep_last_n_networks must be null or a positive integer.")
+
     # BLAST fallback: Windows path vs. plain 'blastp' on Unix
     if not cfg.get("blastp_executable"):
         cfg["blastp_executable"] = (

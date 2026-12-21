@@ -12,7 +12,7 @@ import time
 from typing import Callable, Iterable, Iterator, List, Protocol
 
 from .config_loader import config
-from .file_parser import FileSignature, get_pdb_id, input_file_signature, is_valid_file
+from .file_parser import FileSignature, input_file_signature, is_valid_file, validate_input_folder
 from .input_contract import InputValidationError
 from .logging_utils import get_logger
 from .outputs import write_failed_run_manifest
@@ -122,51 +122,12 @@ def stream_valid_files(folder: str) -> Iterator[str]:
             yield entry.path
 
 
-def validate_input_folder(folder: str) -> list[str]:
-    """Validate and inventory the folder-based input contract before batching."""
-    input_path = Path(folder)
-    if input_path.is_symlink():
-        raise InputValidationError(
-            "SYMLINK_INPUT_NOT_ALLOWED",
-            f"Input directories must not be symbolic links: {input_path}",
-        )
-    if not input_path.exists():
-        raise InputValidationError(
-            "INPUT_PATH_NOT_FOUND",
-            f"input_folder_path does not exist: {input_path}",
-        )
-    if not input_path.is_dir():
-        raise InputValidationError(
-            "INPUT_PATH_NOT_DIRECTORY",
-            f"input_folder_path must be a directory containing PDB/mmCIF files: {input_path}",
-        )
-    file_paths: list[str] = []
-    with os.scandir(str(input_path)) as entries:
-        for entry in entries:
-            if entry.is_symlink() and is_valid_file(entry.path):
-                raise InputValidationError(
-                    "SYMLINK_INPUT_NOT_ALLOWED",
-                    f"Structure inputs must not be symbolic links: {entry.name}",
-                )
-            if entry.is_file(follow_symlinks=False) and is_valid_file(entry.path):
-                file_paths.append(entry.path)
-    if not file_paths:
-        raise InputValidationError(
-            "NO_VALID_INPUT_FILES",
-            f"input_folder_path contains no supported .pdb, .cif, or .mmcif files: {input_path}",
-        )
-    return sorted(file_paths)
-
-
 def append_skipped_batch_log(log_path: str, batch_files: List[str], reason: str) -> None:
     """Append skipped batch details to the shared log file."""
-    with open(log_path, "a", encoding="utf-8") as log_file:
+    with open(log_path, "a", encoding="utf-8", errors="backslashreplace") as log_file:
         for file_path in batch_files:
-            try:
-                pdb_id = get_pdb_id(file_path)
-            except Exception:
-                pdb_id = Path(file_path).name
-            log_file.write(f"{pdb_id}\t{reason}\n")
+            name = Path(file_path).name.replace("\t", "\\t").replace("\r", "\\r").replace("\n", "\\n")
+            log_file.write(f"{name}\t{reason}\n")
 
 
 def create_batches_streaming(

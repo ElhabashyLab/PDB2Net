@@ -250,10 +250,13 @@ def chain_pairs(chains):
         previous = unique.setdefault(chain["unique_chain_id"], chain)
         if (previous.get("model_index", 1), previous["chain_id"]) != (chain.get("model_index", 1), chain["chain_id"]):
             raise InputValidationError("DUPLICATE_CHAIN_IDENTITY", "One chain identity describes different chains or models.")
-    for left, right in itertools.combinations(unique.values(), 2):
-        if left.get("model_index", 1) != right.get("model_index", 1) or left["chain_id"] == right["chain_id"]:
-            continue
-        yield left, right
+    models = {}
+    for chain in unique.values():
+        models.setdefault(chain.get("model_index", 1), []).append(chain)
+    for model in models.values():
+        for left, right in itertools.combinations(model, 2):
+            if left["chain_id"] != right["chain_id"]:
+                yield left, right
 
 
 def select_interaction(structure, left, right, all_atoms_count, ca_neighbors, *, filters=None):
@@ -279,23 +282,36 @@ def select_interaction(structure, left, right, all_atoms_count, ca_neighbors, *,
 def calculate_distances_with_ckdtree(combined_data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Measure contacts, retaining the raw path's type and C-alpha prefilters."""
     results = []
+    for structure in combined_data:
+        edges, _views = measure_structure(structure)
+        results.extend(edges)
+        del _views
+    return results
+
+
+def measure_structure(structure):
+    """Measure one input and return its all-atom trees for optional CSV output."""
     radius_ca, radius_all = _distance_thresholds()
     filters = _interaction_filters()
-    for structure in combined_data:
-        chains = structure["atom_data"]
-        views = {(c["unique_chain_id"], t): ContactView(c, t) for c in chains for t in ("ca", "all_atoms")}
-        for left, right in chain_pairs(chains):
-            kind = determine_interaction_type(left.get("molecule_type"), right.get("molecule_type"))
-            if kind is None:
+    chains = structure["atom_data"]
+    # Construct every all-atom view once. This also validates isolated chains
+    # and atoms outside the C-alpha prefilter, including non-finite coordinates.
+    atoms = {chain["unique_chain_id"]: ContactView(chain) for chain in chains}
+    ca = {chain["unique_chain_id"]: ContactView(chain, "ca") for chain in chains
+          if (chain.get("molecule_type") or "").strip() == "Protein"}
+    results = []
+    for left, right in chain_pairs(chains):
+        kind = determine_interaction_type(left.get("molecule_type"), right.get("molecule_type"))
+        if kind is None:
+            continue
+        a, b = left["unique_chain_id"], right["unique_chain_id"]
+        ca_count = 0
+        if kind == "Protein-Protein":
+            ca_count = count_contacts(ca[a], ca[b], radius_ca)
+            if ca_count < filters["protein_protein_min_ca_neighbors"]:
                 continue
-            a, b = left["unique_chain_id"], right["unique_chain_id"]
-            ca_count = 0
-            if kind == "Protein-Protein":
-                ca_count = count_contacts(views[a, "ca"], views[b, "ca"], radius_ca)
-                if ca_count < filters["protein_protein_min_ca_neighbors"]:
-                    continue
-            all_count = count_contacts(views[a, "all_atoms"], views[b, "all_atoms"], radius_all)
-            edge = select_interaction(structure, left, right, all_count, ca_count, filters=filters)
-            if edge is not None:
-                results.append(edge)
-    return results
+        all_count = count_contacts(atoms[a], atoms[b], radius_all)
+        edge = select_interaction(structure, left, right, all_count, ca_count, filters=filters)
+        if edge is not None:
+            results.append(edge)
+    return results, atoms

@@ -1,10 +1,16 @@
 # Current verification status and remaining work
 
 The current Core 0.2.0rc6 contract is capabilities 4, CLI 3, output 3.1 and facts 1,
-including `mixed_structure_analysis`. The latest full local Linux verification below
-passed 746 tests; native Windows passed 732 with 14 explicit platform/privilege
-skips. Earlier counts and publication records describe their named
-milestones; they are not evidence of publication or deployment of the current pair.
+including `mixed_structure_analysis`. Local Linux verification with Python 3.12
+passed 846 tests, Ruff and the installed-wheel raw/prepared check without the
+Cytoscape extra. The earlier Windows results below apply to their named revision.
+
+The headless comparison against `643573f` used 1BNA, 4HHB, 6M17 and 8ALY with
+the frozen references, one parser, one BLAST thread, detailed contacts and all
+three network formats. All 32 files matched byte for byte, including a repeat
+with six malformed files. Three-run median time fell from 1.77 s to 1.32 s.
+Peak RSS of the main process changed from 227 to 226 MiB. These local results
+exclude child-process memory and do not predict whole-archive throughput.
 
 ## Native Windows file I/O corrections
 
@@ -105,7 +111,8 @@ See the [validation summary](core-quality-audit.md).
   Independent review found no remaining blockers, including preservation of
   CIF token interpretation and existing tag-suffix case handling.
 - Scientific regression uses frozen structure/reference fixtures and independent
-  expected sequences, lengths, contacts and network projections.
+  expected sequences, lengths, contacts and network projections. The real CLI
+  tests for 1EHZ, 170D and 6M17 also check polymer lengths in the same runs.
 - Polymer-role/type lengths exclude nonpolymers and include modified residues.
   Supported fully modified chains are retained; consistent polymer types fill
   otherwise unknown name-based classifications.
@@ -124,7 +131,7 @@ The prepared-input transition and mixed-input orchestration are implemented.
 Adapters own persistence while the shared API prepares, validates, annotates and
 exports. The earlier 653-test milestone resolved the pair-iteration memory issue;
 iteration retains memory proportional to chains. Scientific fixtures and independent
-expected values were preserved. The current 729-test verification is recorded above.
+expected values were preserved.
 
 Existing real fixtures also passed a bounded preparation/streaming measurement,
 including the 20-chain full 8ALY structure and its enriched counterpart. Those
@@ -135,7 +142,6 @@ published baseline and its CI result are documented separately above.
 | Item | Scope |
 | --- | --- |
 | Platform acceptance | Verify supported Windows/macOS installation, paths, external tools and cancellation. Linux checks do not establish those results. |
-| Optional test maintenance | Reduce repeated full CLI runs for already-covered polymer lengths where this preserves focused regression diagnostics. |
 
 No full archive run or production deployment is part of this local transition.
 This status file records work; it does not grant permission to perform it.

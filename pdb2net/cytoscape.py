@@ -18,6 +18,9 @@ import time
 import subprocess
 import zlib
 import tempfile
+from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 os.environ.setdefault("MPLCONFIGDIR", os.path.join(tempfile.gettempdir(), "pdb2net-matplotlib"))
@@ -41,6 +44,17 @@ from .visual_style import (
 
 # Unique tag per Python run so styles are always fresh across runs
 STYLE_RUN_TAG = f"{int(time.time() * 1000)}_{os.getpid()}"
+_created_networks = ContextVar("created_networks", default=None)
+
+
+@contextmanager
+def live_network_run():
+    """Only SUIDs returned during this export are eligible for pruning."""
+    token = _created_networks.set(deque())
+    try:
+        yield
+    finally:
+        _created_networks.reset(token)
 
 
 def _get_py4cytoscape():
@@ -296,10 +310,6 @@ def create_cytoscape_network(
     combined_protein = profile["is_combined_protein_network"]
     combined_network = profile["is_combined_network"]
 
-    existing_networks = p4c.get_network_list()
-    while len(existing_networks) > config["keep_last_n_networks"]:
-        p4c.delete_network(existing_networks.pop(0))
-
     title_lower = str(network_title).lower()
     if "combined" in title_lower:
         collection_name = "PDB2Net — Combined"
@@ -325,8 +335,19 @@ def create_cytoscape_network(
         write_network()
         return
 
-    if combined_network:
-        _load_edge_attributes_by_name(network_suid, edges_df)
+    _load_edge_attributes_by_name(network_suid, edges_df)
+    keep = config.get("keep_last_n_networks")
+    created = _created_networks.get()
+    if created is not None and type(keep) is int and keep > 0 and type(network_suid) is int:
+        created.append(network_suid)
+        if len(created) > keep:
+            oldest = created.popleft()
+            try:
+                p4c.delete_network(oldest)
+            except Exception as exc:
+                # The user may already have closed this network.
+                if _verbose_enabled():
+                    print(f"[cytoscape] Could not close network {oldest}: {exc}")
 
     if linked_identity:
         style_name = (

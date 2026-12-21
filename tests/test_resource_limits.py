@@ -237,6 +237,7 @@ def test_parser_scheduler_can_collect_one_file_error_without_losing_successes(
     assert [entry["pdb_id"] for entry in parsed] == ["GOOD"]
     assert list(errors) == [str(paths[1])]
     assert isinstance(errors[str(paths[1])], InputValidationError)
+    assert errors[str(paths[1])].__traceback__ is None
 
 
 def test_compaction_preserves_network_metadata_but_drops_atoms() -> None:
@@ -315,6 +316,12 @@ def test_annotation_summary_counts_sifts_and_database_hits() -> None:
 
 
 def test_staged_pipeline_runs_expensive_stages_per_batch_and_exports_once(tmp_path: Path, monkeypatch) -> None:
+    import weakref
+
+    class RawAtoms(list):
+        pass
+
+    previous_atoms = []
     input_dir = tmp_path / "inputs"
     input_dir.mkdir()
     for name in ["a.cif", "b.cif"]:
@@ -343,8 +350,9 @@ def test_staged_pipeline_runs_expensive_stages_per_batch_and_exports_once(tmp_pa
     exported = []
 
     def fake_parse(paths, **_kwargs):
+        assert all(ref() is None for ref in previous_atoms)
         parsed_batches.append([Path(path).name for path in paths])
-        return [
+        structures = [
             {
                 "pdb_id": Path(path).stem.upper(),
                 "file_path": path,
@@ -366,6 +374,10 @@ def test_staged_pipeline_runs_expensive_stages_per_batch_and_exports_once(tmp_pa
             }
             for path in paths
         ]
+        for structure in structures:
+            structure["atom_data"] = RawAtoms(structure["atom_data"])
+            previous_atoms.append(weakref.ref(structure["atom_data"]))
+        return structures
 
     monkeypatch.setattr(pipeline, "_parse_input_files", fake_parse)
     monkeypatch.setattr(

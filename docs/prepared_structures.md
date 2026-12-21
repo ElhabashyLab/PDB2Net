@@ -101,7 +101,9 @@ explain how the separate taxonomy snapshot is applied.
 
 `analyze_prepared(structures, config, output_paths=None, contact_sources=None,
 provenance=None, *, native_sources=None, web_output_dir=None)` takes facts dictionaries and a complete
-configuration snapshot. Run it in a dedicated process with one immutable
+configuration snapshot. Keep all supplied records unchanged until the API call
+returns, including records yielded by generators in mixed runs. Core validates
+facts before internal reuse. Run it in a dedicated process with one immutable
 reference generation, just as for the ordinary CLI. It validates facts before
 materializing mutable annotation records; supplied facts are not modified.
 

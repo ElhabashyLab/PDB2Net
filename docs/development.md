@@ -382,7 +382,9 @@ python3 scripts/run_goldstandard_check.py \
   --expected /path/to/goldstandard/expected
 ```
 
-Run the configured headless pipeline first, then compare the newest output:
+Without `--actual`, the script runs the configured input folder headlessly
+in a new directory under the output root and compares only that run.
+Keep the output root outside the expected directory.
 
 ```bash
 python3 scripts/run_goldstandard_check.py \

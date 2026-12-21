@@ -250,7 +250,7 @@ def _search_policy_payload() -> Dict[str, Any]:
                 "long": _diamond_thresholds(200),
             },
             "selection_policy": {
-                "version": 1,
+                "version": 2 if diamond_uniref90_enabled() else 1,
                 "dynamic_margin_fraction": 0.05,
                 "dynamic_margin_floor": 4.0,
                 "dynamic_margin_cap": 10.0,
@@ -1289,27 +1289,22 @@ def _select_diamond_hit(
     seen_any = False
 
     for line in rows:
-        cols = line.rstrip("\n").split("\t")
-        if len(cols) < 10:
-            continue
-
+        cols = line.rstrip("\r\n").split("\t", 9)
+        if len(cols) != 10 or not cols[1].strip():
+            raise ValueError("Malformed DIAMOND alignment row.")
         sseqid = cols[1].strip()
-        try:
-            pident = float(cols[2])
-            qstart = int(float(cols[4]))
-            qend = int(float(cols[5]))
-            qlen = int(float(cols[6]))
-            evalue = float(cols[7])
-            bitscore = float(cols[8])
-            title = cols[9]
-        except (TypeError, ValueError):
-            continue
-
-        if qlen <= 0:
-            continue
+        pident = float(cols[2])
+        length, qstart, qend, qlen = map(int, cols[3:7])
+        evalue, bitscore = map(float, cols[7:9])
+        title = cols[9]
+        if (qlen != qlen0 or not 1 <= qstart <= qend <= qlen
+                or length < qend - qstart + 1 or not 0 <= pident <= 100
+                or not math.isfinite(evalue) or evalue < 0
+                or not math.isfinite(bitscore) or bitscore < 0):
+            raise ValueError("Invalid DIAMOND alignment values.")
 
         seen_any = True
-        qcov = max(0.0, min(1.0, (abs(qend - qstart) + 1) / float(qlen)))
+        qcov = (qend - qstart + 1) / qlen
         if (
             evalue > max_evalue
             or qcov < min_query_coverage
@@ -1462,8 +1457,9 @@ def _run_diamond_uniref90_batch(
                 with open(output_file, "r", encoding="utf-8") as handle:
                     for line in handle:
                         query_id = line.split("\t", 1)[0]
-                        if query_id in rows_by_query:
-                            rows_by_query[query_id].append(line)
+                        if query_id not in rows_by_query:
+                            raise ValueError("Unexpected DIAMOND query identifier.")
+                        rows_by_query[query_id].append(line)
 
                 for query_id, (key, sequence, label) in query_ids.items():
                     hit = _select_diamond_hit(

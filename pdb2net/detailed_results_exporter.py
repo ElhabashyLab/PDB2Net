@@ -109,13 +109,6 @@ class DetailedInteractionBudget:
         }
 
 
-def _csv_record(values: Sequence[object]) -> bytes:
-    """Serialize one stable UTF-8 CSV record with Unix newlines."""
-    buffer = io.StringIO(newline="")
-    csv.writer(buffer, lineterminator="\n").writerow(values)
-    return buffer.getvalue().encode("utf-8")
-
-
 class _AtomicBoundedCsvWriter:
     def __init__(self, output_file: Path, budget: DetailedInteractionBudget) -> None:
         self.output_file = output_file
@@ -125,6 +118,8 @@ class _AtomicBoundedCsvWriter:
         )
         self._handle: BinaryIO | None = None
         self._buffer = bytearray()
+        self._row = io.StringIO(newline="")
+        self._writer = csv.writer(self._row, lineterminator="\n")
 
     def __enter__(self) -> "_AtomicBoundedCsvWriter":
         if self.output_file.exists() or self.output_file.is_symlink():
@@ -140,7 +135,10 @@ class _AtomicBoundedCsvWriter:
         return self
 
     def write(self, values: Sequence[object], *, rows: int = 1) -> None:
-        payload = _csv_record(values)
+        self._row.seek(0)
+        self._row.truncate()
+        self._writer.writerow(values)
+        payload = self._row.getvalue().encode("utf-8")
         self.budget.reserve(len(payload), rows=rows)
         if self._buffer and len(self._buffer) + len(payload) > _WRITE_BUFFER_BYTES:
             self._flush()
@@ -204,6 +202,7 @@ def export_detailed_interactions(
     *,
     budget: DetailedInteractionBudget | None = None,
     contact_rows=None,
+    contact_views=None,
 ) -> DetailedInteractionBudget:
     """Write one bounded per-structure detailed interaction table."""
     pdb_id = structure_data["pdb_id"]
@@ -229,10 +228,13 @@ def export_detailed_interactions(
     accepted = {(str(edge["chain_a"]), str(edge["chain_b"])): edge for edge in interactions}
 
     def measured_rows():
-        views = {key: ContactView(chain) for key, chain in chains_by_unique_id.items()}
+        views = {} if contact_views is None else contact_views
         for a, b in accepted:
-            if a not in views or b not in views:
+            if a not in chains_by_unique_id or b not in chains_by_unique_id:
                 continue
+            for key in (a, b):
+                if key not in views:
+                    views[key] = ContactView(chains_by_unique_id[key])
             for left, right, distance in unique_contacts(views[a], views[b], radius, budget=active_budget):
                 yield (a, b, left.site[0], left.site[1], left.residue, left.atom_name,
                        right.site[0], right.site[1], right.residue, right.atom_name, distance)

@@ -960,3 +960,27 @@ def test_fasta_byte_cap_uses_exact_record_boundary() -> None:
 
     assert exact_chunks == [queries]
     assert below_boundary_chunks == [[queries[0]], [queries[1]]]
+
+
+@pytest.mark.parametrize("bad", [
+    "other\tUniRef90_P12345\t99\t100\t1\t100\t100\t1e-40\t220\ttitle",
+    "query\tshort",
+    "query\tUniRef90_P12345\t99\t100\t100\t1\t100\t1e-40\t220\ttitle",
+    "query\tUniRef90_P12345\tnan\t100\t1\t100\t100\t1e-40\t220\ttitle",
+    "query\tUniRef90_P12345\t99\t100\t1\t100\t101\t1e-40\t220\ttitle",
+    "query\tUniRef90_P12345\t99\t100\t1\t100\t100\tinf\t220\ttitle",
+    "query\tUniRef90_P12345\t99\t100\t1\t100\t100\t1e-40\tinvalid\ttitle",
+])
+def test_bad_diamond_results_are_errors_not_cached_misses(tmp_path, monkeypatch, bad):
+    monkeypatch.setitem(uniprot_matcher.config, "diamond", {
+        "enabled": True, "uniref90_db_path": str(tmp_path / "mini"),
+    })
+
+    def return_bad_row(self, command, *, tool):
+        Path(command[command.index("--out") + 1]).write_text(bad + "\n")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(uniprot_matcher.SearchProcesses, "run", return_bad_row)
+    outcome = uniprot_matcher._run_diamond_uniref90_batch([("sample", "M" * 100, "")])["sample"]
+    assert outcome.is_error
+    assert "DIAMOND" in outcome.error

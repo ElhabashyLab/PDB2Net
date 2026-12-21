@@ -287,7 +287,7 @@ def export_cx2_headless(
     )
     if "id" in edge_extra_fields:
         raise ValueError("CX2 edge attribute objects must not contain the reserved id field.")
-    normalized_edges: list[tuple[tuple[str, str, str, str], dict[str, Any]]] = []
+    normalized_edges: list[tuple[tuple[str, str, str], dict[str, Any]]] = []
     seen_edges: set[tuple[str, str, str]] = set()
     for raw in raw_edges:
         source_label = str(raw.get("source", ""))
@@ -313,9 +313,8 @@ def export_cx2_headless(
             converted = _cx_attr_value(raw.get(field))
             if converted != "":
                 values[field] = converted
-        sort_payload = json.dumps(values, ensure_ascii=False, sort_keys=True, allow_nan=False)
         normalized_edges.append(
-            ((duplicate_key[0], duplicate_key[1], interaction, sort_payload), {
+            (duplicate_key, {
                 "s": node_id_map[source_label],
                 "t": node_id_map[target_label],
                 "v": values,

@@ -23,7 +23,13 @@ Deleting a search cache does not refresh a process's reference mappings.
 The normal annotation path collects the display, canonical and legacy PDB
 identifiers in each batch before loading its SIFTS segments. Every segment
 for a requested structure is retained, including multiple accessions and
-case-sensitive author chains. The default SIFTS readers still accept calls
+case-sensitive author chains. UniProt assignment and name lookup use uppercase
+keys for complete UniProt accessions only. Isoform suffixes remain distinct.
+Embedded segments keep their original spelling in facts and exported evidence.
+The same assignment runs on raw and prepared structures, so the geometry
+profile is unchanged.
+
+The default SIFTS readers still accept calls
 without a selection and return the complete reference. The SIFTS and PDB
 header caches retain up to four selections each per process. When another
 batch needs different IDs, Core indexes the relevant line offsets in memory
@@ -72,7 +78,10 @@ With no configured snapshot or usable source, the same competition and
 identity tests run without a lineage veto. Sequence identity alone cannot
 guarantee the correct accession, especially for fragments, truncated search
 results and conflicting records. The confidence label is uncalibrated.
-Optional DIAMOND stays disabled by default and has its own annotation rules.
+Optional DIAMOND stays disabled by default. An unknown query, incomplete
+alignment row, invalid number or inconsistent query span fails the search.
+Only a valid result can produce a cached miss. The DIAMOND selection signature
+changes only when this optional fallback is enabled.
 
 Within a batch, BLASTP searches each distinct uncached sequence once. Each
 native lineage context gets a separate decision. SQLite stores this decision

@@ -11,7 +11,7 @@ from collections import Counter
 
 import gemmi
 
-from .coordinates import ID, MAX_ASSEMBLIES, ORIGINAL
+from .coordinates import ID, MAX_ASSEMBLIES, ORIGINAL, auto_model_position
 from .contracts import STRUCTURE_FACTS_SCHEMA_VERSION
 from .data_processor import PARSER_SEMANTICS
 from .distances import INTERACTION_PIPELINE_VERSION
@@ -41,7 +41,7 @@ def geometry_profile():
         "parser": PARSER_SEMANTICS, "gemmi": gemmi.__version__,
         "contacts": INTERACTION_PIPELINE_VERSION,
         "sequence_type_policy": "polymer-residues-v2", "length_policy": "polymer-length-v4",
-        "source_scope": "original_and_assemblies_v1", "structure_model_policy": "first",
+        "source_scope": "original_and_assemblies_v1", "structure_model_policy": "auto",
         "ca_radius": 12.0, "all_atoms_radius": 5.0,
     }
 
@@ -78,7 +78,9 @@ def _validate_coordinates(info):
     _require(isinstance(numbers, list) and numbers and all(type(n) is int for n in numbers)
              and type(info["nmr"]) is bool and type(info["supplied_assembly"]) is bool
              and (representative is None or (info["nmr"] and _integer(representative, 1)
-                                             and representative <= len(numbers))), "Invalid model metadata.")
+                                             and representative <= len(numbers)
+                                             and numbers[representative - 1] > 0
+                                             and numbers.count(numbers[representative - 1]) == 1)), "Invalid model metadata.")
     definitions = info["assemblies"]
     _require(isinstance(definitions, list) and len(definitions) <= MAX_ASSEMBLIES
              and not (info["supplied_assembly"] and definitions), "Invalid assembly list.")
@@ -121,6 +123,7 @@ def validate_facts(value):
         _require(isinstance(warning, dict) and set(warning) == {"code", "message"}
                  and _text(warning["code"], 128) and _text(warning["message"], 4000), "Warning is invalid.")
     groups = _validate_coordinates(value["coordinates"])
+    position = auto_model_position(value["coordinates"])
     members = {None: set(), **{k: set() for k, v in groups.items() if v["independent"]}}
     chains = value["chains"]
     _require(isinstance(chains, list) and 0 < len(chains) <= MAX_CHAINS, "Chain count is invalid.")
@@ -137,13 +140,13 @@ def validate_facts(value):
             display += ":assembly" + key
         _require(_text(chain["chain_id"]) and chain["chain_id"].strip() == chain["chain_id"], "Chain ID is invalid.")
         members[chain.get("assembly_id")].add(chain["chain_id"])
-        expected = ChainIdentity(identity.key, display, chain["chain_id"], 1)
+        expected = ChainIdentity(identity.key, display, chain["chain_id"], position)
         try:
             _require(ChainIdentity.from_mapping(chain["chain_identity"]) == expected, "Chain identity is inconsistent.")
         except (TypeError, ValueError, AttributeError) as exc:
             raise InputValidationError("INVALID_STRUCTURE_FACTS", "Chain identity is invalid.") from exc
         _require(chain["chain_identity"] == expected.as_dict() and type(chain["model_index"]) is int
-                 and chain["model_index"] == 1 and chain["structure_key"] == identity.key
+                 and chain["model_index"] == position and chain["structure_key"] == identity.key
                  and chain["structure_display_id"] == identity.display_id
                  and chain["unique_chain_id"] == expected.node_id(include_model=False), "Chain identity is inconsistent.")
         _require(chain["unique_chain_id"] not in lookup, "Duplicate chain identity.")

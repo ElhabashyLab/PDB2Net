@@ -23,7 +23,7 @@
     "assign_uniprot_id": "never"
   },
   "layout_mode": "python_fast",
-  "structure_model_policy": "first",
+  "structure_model_policy": "auto",
   "structure_assembly_policy": "auto",
   "interaction_filters": {
     "protein_protein_min_ca_neighbors": 10,

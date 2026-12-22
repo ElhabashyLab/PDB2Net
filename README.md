@@ -230,7 +230,7 @@ You can override individual settings via ENV:
 | `PDB2NET_PP_MIN_ALL_ATOM_CONTACTS` | `interaction_filters.protein_protein_min_all_atom_contacts` |
 | `PDB2NET_PNA_MIN_ALL_ATOM_CONTACTS` | `interaction_filters.protein_nucleic_acid_min_all_atom_contacts` |
 | `PDB2NET_NA_MIN_ALL_ATOM_CONTACTS` | `interaction_filters.nucleic_acid_min_all_atom_contacts` |
-| `PDB2NET_STRUCTURE_MODEL_POLICY` | `structure_model_policy` (`first`, `all` or a position such as `"17"`) |
+| `PDB2NET_STRUCTURE_MODEL_POLICY` | `structure_model_policy` (`auto`, `first`, `all` or a position such as `"17"`) |
 | `PDB2NET_STRUCTURE_ASSEMBLY_POLICY` | `structure_assembly_policy` (`auto`, `asymmetric_unit`, `all` or a deposited ID) |
 
 ## Examples:
@@ -254,8 +254,7 @@ directory. If unset, PDB2Net keeps the previous default next to `blast_db_path`.
 
 For automated webserver jobs, keep `open_in_cytoscape: false`, set
 `blast_cache_path` to a writable cache directory, and leave
-`structure_model_policy: "first"` unless you intentionally want all models from
-multi-model structures represented as separate chain nodes.
+`structure_model_policy: "auto"` for automatic NMR selection.
 
 For model selection `"all"`, disable both protein-network outputs. They require a single model.
 
@@ -272,7 +271,7 @@ For model selection `"all"`, disable both protein-network outputs. They require 
 ```
 
 Detailed CSVs then use model-qualified chain IDs such as `1ABC:model2:A` in
-`Chain_A` and `Chain_B`; the default `"first"` mode keeps author chain IDs.
+`Chain_A` and `Chain_B`. Both `"auto"` and `"first"` keep author chain IDs.
 
 ### Swiss-Prot chain annotation
 
@@ -547,6 +546,13 @@ the first listed assembly if ID 1 is absent. NMR entries, recognized assembly
 downloads and inputs without assembly definitions use supplied coordinates.
 Choose `"asymmetric_unit"` to reproduce the earlier behavior on original files.
 An expanded file cannot recover chains omitted from its source.
+
+Model selection is independent. The default `structure_model_policy: "auto"`
+uses the single declared representative of an NMR ensemble when the model
+number matches exactly one model. Otherwise it uses the first model. A PDB
+REMARK 210 and the corresponding mmCIF field (including enriched NextGen
+mmCIF) have the same meaning. The summary records positions in file order
+and the original model numbers. With numbers 7 and 42, select `"2"` for 42.
 
 For example, to analyze the second assembly and the first model, set these keys
 in your JSON configuration.

@@ -212,7 +212,7 @@ def export_detailed_interactions(
     from .config_loader import config
 
     radius = float(config["distance_thresholds"]["all_atoms_radius"])
-    include_models = str(config.get("structure_model_policy", "first")).strip().lower() != "first"
+    include_models = str(config.get("structure_model_policy", "auto")).strip().lower() not in ("auto", "first")
     active_budget = budget or DetailedInteractionBudget()
 
     chains_by_unique_id = {

@@ -21,10 +21,13 @@ Large polymer tables therefore do not consume the annotation-segment budget.
 Scheme precedence, ambiguous mappings and atom-site fallback are unchanged.
 
 The fixed profile covers the original coordinates and deposited assemblies
-of the first model, 5 Å polymer-heavy-atom
+of the automatic model (unique declared NMR representative or first model), 5 Å polymer-heavy-atom
 contacts and 12 Å C-alpha neighbours, using the current occupancy and alternative
 site rules. Its identity includes parser/Gemmi, sequence/type, length and contact
 policies, and excludes reference generations, sequence-search policy and rendering.
+The change from `first` to `auto` changes the geometry fingerprint. Rebuild
+facts and contacts together. Explicit `first` can only match the automatic
+profile when that position is 1. Use raw inputs for other model choices.
 
 The current contact policy is `pdb2net-distance-classification-v3` (exact decimal
 decisions at numerical cutoff boundaries), and the sequence/type policy is

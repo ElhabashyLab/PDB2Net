@@ -370,7 +370,7 @@ Do not run full batch jobs on large datasets during routine development. Use tin
 
 ## Detailed interaction CSVs
 
-With `structure_model_policy: "first"`, `Chain_A` and `Chain_B` contain the
+With `structure_model_policy: "auto"` or `"first"`, `Chain_A` and `Chain_B` contain the
 author chain IDs. With `"all"`, they contain the same model-qualified IDs used
 by the chain networks, for example `1ABC:model2:A`. This distinguishes contacts
 from different models without changing the CSV columns.

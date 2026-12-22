@@ -7,7 +7,7 @@ import time
 
 from . import __version__, pipeline
 from .config_loader import activate_config, config as active_config
-from .coordinates import select_coordinates
+from .coordinates import matches_prepared_model, model_policy, select_coordinates
 from .contact_atoms import contact_views, count_contacts, unique_contacts
 from .detailed_results_exporter import DetailedInteractionBudget, export_detailed_interactions
 from .distances import chain_pairs, select_interaction
@@ -47,7 +47,7 @@ def _reusable_validated_upload(source, facts, config, *, expected_signature, exp
     from .file_parser import extract_structure_identity_from_filename, structure_format
 
     profile = geometry_profile()
-    if (config.get("structure_model_policy", "first") != "first"
+    if (not matches_prepared_model(config, facts["coordinates"])
             or any(config["distance_thresholds"][key] != profile[key]
                    for key in ("ca_radius", "all_atoms_radius")) or facts["warnings"]):
         return False
@@ -133,8 +133,8 @@ def prepare_structure(source, profile=None, contact_sink=None, *, native_source_
     files and sequence-search databases are never needed by this operation.
     """
     profile = geometry_profile() if profile is None else profile
-    if profile != geometry_profile() or active_config.get("structure_model_policy", "first") != "first":
-        raise InputValidationError("STRUCTURE_PROFILE_UNSUPPORTED", "Preparation requires the fixed first-model geometry profile.")
+    if profile != geometry_profile() or model_policy(active_config) not in ("auto", "first"):
+        raise InputValidationError("STRUCTURE_PROFILE_UNSUPPORTED", "Preparation requires the automatic model profile.")
     source = str(source)
     signature = input_file_signature(source)
     limits = pipeline._resource_limits()
@@ -147,6 +147,8 @@ def prepare_structure(source, profile=None, contact_sink=None, *, native_source_
         raise InputValidationError("INVALID_STRUCTURE_FACTS", "Preparation requires an official PDB identity.")
     if not structure["atom_data"]:
         raise InputValidationError("NO_VALID_CHAINS", "No supported contact chains were found.")
+    if not matches_prepared_model(active_config, structure["coordinates"]):
+        raise InputValidationError("STRUCTURE_PROFILE_UNSUPPORTED", "Preparation requires the automatic NMR model.")
     if len(structure["atom_data"]) > MAX_CHAINS:
         raise InputValidationError("STRUCTURE_FACTS_LIMIT_EXCEEDED", "Too many chains to prepare.")
     chains = []
@@ -216,7 +218,7 @@ def analyze_prepared(structures, config, output_paths=None, contact_sources=None
         pipeline._validate_web_reference_manifest(web_output_dir)
         annotation_config = network_annotation_config()
         profile = geometry_profile()
-        if (active_config.get("structure_model_policy", "first") != "first"
+        if (model_policy(active_config) not in ("auto", "first")
                 or any(active_config["distance_thresholds"][k] != profile[k] for k in ("ca_radius", "all_atoms_radius"))):
             raise InputValidationError("STRUCTURE_PROFILE_UNSUPPORTED", "Prepared analysis requires the stored model policy and radii.")
         if web_output_dir:
@@ -230,6 +232,8 @@ def analyze_prepared(structures, config, output_paths=None, contact_sources=None
         total_chains = total_pairs = 0
         for payload in structures:
             payload = validate_facts(payload)
+            if not matches_prepared_model(active_config, payload["coordinates"]):
+                raise InputValidationError("STRUCTURE_PROFILE_UNSUPPORTED", "Prepared inputs use the automatic NMR model.")
             total_chains += len(payload["chains"])
             total_pairs += len(payload["pairs"])
             if total_chains > MAX_REQUEST_CHAINS or total_pairs > MAX_REQUEST_PAIRS:

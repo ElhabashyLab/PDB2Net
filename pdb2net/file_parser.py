@@ -800,7 +800,8 @@ def _read_compatibility_files(file_paths: List[str]) -> List[Dict[str, Any]]:
             continue
         identity = StructureIdentity.from_mapping(parsed["structure_identity"])
         structures.append(
-            {"file_path": file_path, "pdb_id": identity.display_id, "structure": parsed["structure"]}
+            {"file_path": file_path, "pdb_id": identity.display_id, "structure": parsed["structure"],
+             "coordinates": parsed["coordinates"]}
         )
     return structures
 

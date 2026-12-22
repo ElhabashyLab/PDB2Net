@@ -86,6 +86,59 @@ def test_model_position_and_explicit_representative_are_distinct(tmp_path):
         pipeline.process_single_file(path)
 
 
+@pytest.mark.parametrize("suffix", [".cif", ".mmcif.gz", ".pdb", ".ent.gz"])
+def test_automatic_nmr_uses_position_of_declared_serial(tmp_path, suffix):
+    from pdb2net.structure_analysis import reusable_upload
+
+    source = example(tmp_path / "source.cif", nmr=True)
+    data = Path(source).read_bytes()
+    if suffix.startswith((".pdb", ".ent")):
+        pdb = gemmi.read_structure(source).make_pdb_string()
+        data = pdb.encode()
+        remark = b"REMARK 210 BEST REPRESENTATIVE CONFORMER IN THIS ENSEMBLE : 42\n"
+        data = data.replace(b"MODEL ", remark + b"MODEL ", 1)
+    path = tmp_path / ("1abc" + suffix)
+    path.write_bytes(gzip.compress(data) if suffix.endswith(".gz") else data)
+    config["structure_model_policy"] = "auto"
+    result = pipeline.process_single_file(str(path))
+    assert result["variants"][0]["models"] == [2]
+    assert result["coordinates"]["model_numbers"] == [7, 42]
+    facts = prepare_structure(path)
+    assert facts["pairs"] == []
+    assert [c["model_index"] for c in facts["chains"]] == [2, 2]
+    assert reusable_upload(path, facts, config)
+    config["structure_model_policy"] = "first"
+    assert not reusable_upload(path, facts, config)
+    with pytest.raises(InputValidationError, match="STRUCTURE_PROFILE_UNSUPPORTED"):
+        prepare_structure(path)
+    facts["coordinates"]["representative"] = None
+    with pytest.raises(InputValidationError, match="INVALID_STRUCTURE_FACTS"):
+        validate_facts(facts)
+
+
+@pytest.mark.parametrize("serial,position", [("' 42 '", 2), ("+42", 2), ("0042", 2), ("'42,7'", 1), ("?", 1)])
+def test_auto_mmcif_accepts_exactly_one_number(tmp_path, serial, position):
+    path = tmp_path / "1abc.cif"
+    example(path, nmr=True)
+    tag = "_pdbx_nmr_representative.conformer_id "
+    path.write_text(path.read_text().replace(tag + "42", tag + serial))
+    config["structure_model_policy"] = "auto"
+    assert pipeline.process_single_file(str(path))["variants"][0]["models"] == [position]
+
+
+@pytest.mark.parametrize("values", [[], ["2, 3"], ["2A"], ["2", "?"], ["2", "2"], ["3"], ["0"]])
+def test_auto_requires_one_unambiguous_declaration(tmp_path, values):
+    path = tmp_path / "1abc.pdb"
+    remarks = "".join(f"REMARK 210 BEST REPRESENTATIVE CONFORMER IN THIS ENSEMBLE : {v}\n" for v in values)
+    atom = "ATOM      1  P     U A   1       0.000   0.000   0.000  1.00 20.00           P  \n"
+    path.write_text("EXPDTA    SOLUTION NMR\n" + remarks
+                    + "".join(f"MODEL     {i:4d}\n{atom}ENDMDL\n" for i in [1, 2]) + "END\n")
+    config["structure_model_policy"] = "auto"
+    result = pipeline.process_single_file(str(path))
+    assert result["coordinates"]["nmr"] and result["coordinates"]["representative"] is None
+    assert result["variants"][0]["models"] == [1]
+
+
 def test_xxxx_content_identity(tmp_path):
     content = b"data_XXXX\n_entry.id XXXX\n"
     paths = [tmp_path / "8cta.cif", tmp_path / "copy.cif.gz", tmp_path / "8cta.mmcif"]
@@ -127,12 +180,12 @@ def test_explicit_and_unavailable_assembly(tmp_path):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("model,assembly,nets", [("first", "auto", 1), ("all", "auto", 2),
+@pytest.mark.parametrize("model,assembly,nets", [("auto", "auto", 1), ("first", "auto", 1), ("all", "auto", 2),
                                                  ("2", "B2", 1), ("all", "all", 4), ("first", "all", 2)])
 def test_end_to_end_selection(tmp_path, integration_config, model, assembly, nets):
     inputs = tmp_path / "inputs"
     inputs.mkdir()
-    path = example(inputs / "1abc.cif")
+    path = example(inputs / "1abc.cif", nmr=model == "auto")
     cfg = copy.deepcopy(integration_config)
     cfg.update(structure_assembly_policy=assembly, structure_model_policy=model,
                output_path=str(tmp_path / "work"), export_detailed_interactions=True)
@@ -147,7 +200,9 @@ def test_end_to_end_selection(tmp_path, integration_config, model, assembly, net
     assert len(files) == (2 if assembly == "all" else 1)
     if assembly == "all":
         assert sum(len(list(csv.DictReader(s.splitlines()))) for s in files.values()) == 1
-    if model == "first":
+    if model == "auto":
+        assert report["structure_inputs"][0]["variants"][0]["models"] == [2]
+    if model in ("auto", "first"):
         rows = []
         facts = prepare_structure(path, contact_sink=rows.append)
         analyze_prepared([facts], cfg, contact_sources={"pdb_00001abc": lambda: iter(rows)},

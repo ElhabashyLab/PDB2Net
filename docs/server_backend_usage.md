@@ -247,7 +247,7 @@ positions and a `files` mapping from generated basenames to `chain`, `protein`,
 `contacts` or the integer position of a model-specific chain graph. Only serve
 files listed by the corresponding artifact list. Multiple variants still
 count as one input. Inspect `config.structure_assembly_policy` and
-`config.structure_model_policy` for the request. An explicit missing selection
+`config.structure_model_policy` for the request. The default `auto` selects a unique declared NMR representative or position 1. Read `variants[].models` for the actual positions and `coordinates.model_numbers` for their corresponding serial numbers. An explicit missing selection
 raises `ASSEMBLY_UNAVAILABLE` or `MODEL_UNAVAILABLE`. Invalid definitions and
 expansion limits raise `INVALID_ASSEMBLY` or `ASSEMBLY_LIMIT_EXCEEDED`.
 

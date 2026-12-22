@@ -7,7 +7,7 @@ they are not affinity, normalized interface size or independent evidence counts.
 ## Supplied coordinates and model policy
 
 Choose assemblies and models independently. The defaults are
-`structure_assembly_policy: "auto"` and `structure_model_policy: "first"`.
+`structure_assembly_policy: "auto"` and `structure_model_policy: "auto"`.
 
 | Assembly choice | Coordinates |
 | --- | --- |
@@ -30,14 +30,20 @@ distinct labels and expose their source and operator in the chain graph.
 For files with only the placeholder `XXXX`, the identity uses the expanded
 file digest. A readable filename prefix does not establish a PDB or UniProt ID.
 
+The default model policy `auto` uses the declared NMR representative from
+[mmCIF](https://mmcif.wwpdb.org/dictionaries/mmcif_pdbx_v50.dic/Items/_pdbx_nmr_representative.conformer_id.html)
+or the equivalent [PDB REMARK 210](https://mmcif.wwpdb.org/docs/pdb_to_pdbx_correspondences.html).
+Exactly one valid positive model number must identify a unique position.
+Missing, malformed, conflicting or unmatched declarations fall back to
+position 1. Other experimental methods use position 1.
+
 Model positions start at 1 in file order. Use `first`, one quoted position,
 or `all` for separate chain networks. An ensemble contains alternative
 coordinate sets. No geometric edges cross models or assemblies. Both protein
 projections require a single model. Combined chains may still connect
 different inputs by identity when selecting all models of one assembly.
 Original model numbers and any uniquely identified NMR representative are
-recorded in the run summary. The selection never silently changes to that
-representative. Models without usable chains can leave gaps in the output.
+recorded in the run summary. Explicit selections override the default. Models without usable chains can leave gaps in the output.
 
 Missing explicit selections and malformed operations fail with diagnostics.
 Expansion is bounded per input at 256 definitions, 50,000 chain instances,
@@ -47,7 +53,7 @@ operation uses the original atoms directly. It counts spatially possible
 chain pairs against the remaining budget before contact measurement. Distinct
 geometries retain their expansion limits. Choose a smaller assembly or original
 coordinates if a limit applies. Prepared analysis requires matching facts
-and the first model.
+and a model choice compatible with the automatic position.
 
 ## Four output views
 

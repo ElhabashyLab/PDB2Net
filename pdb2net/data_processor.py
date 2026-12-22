@@ -25,7 +25,7 @@ import gemmi
 from typing import Any, Dict, List
 
 from .config_loader import config
-from .coordinates import model_policy
+from .coordinates import auto_model_position, model_policy
 from .atom_metadata import atom_key
 from .input_contract import InputValidationError
 from .residue_types import AMINO_ACIDS, DNA_RESIDUES, POLYMER_MOLECULE_TYPES, RNA_RESIDUES, normalize_residue_name
@@ -136,8 +136,11 @@ def process_structure(structure_data: Dict[str, Any]) -> Dict[str, Any]:
     policy = model_policy(config)
     models = list(enumerate(structure, 1))
     if policy != "all":
-        position = 1 if policy == "first" else int(policy)
-        if policy != "first" and position > len(models):
+        if policy == "auto":
+            position = auto_model_position(structure_data.get("coordinates", ({},))[0])
+        else:
+            position = 1 if policy == "first" else int(policy)
+        if policy.isdigit() and position > len(models):
             raise InputValidationError("MODEL_UNAVAILABLE",
                                        f"Requested model {position} is unavailable. The input has {len(models)} models.")
         models = models[position - 1:position]
@@ -158,7 +161,7 @@ def process_structure(structure_data: Dict[str, Any]) -> Dict[str, Any]:
                 chain_id=chain_id,
                 model_index=model_index,
             )
-            unique_chain_id = chain_identity.node_id(include_model=policy != "first")
+            unique_chain_id = chain_identity.node_id(include_model=policy not in ("auto", "first"))
             residues: List[Dict[str, Any]] = []
             is_valid_chain = False
 

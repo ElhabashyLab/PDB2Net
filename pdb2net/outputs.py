@@ -137,7 +137,7 @@ def _variant_files(inputs, generated, config):
 
     networks = {Path(p).name for p in generated.get("network_files", [])}
     tables = {Path(p).name for p in generated.get("interaction_csv_files", [])}
-    multi = str(config.get("structure_model_policy", "first")).strip().lower() == "all"
+    multi = str(config.get("structure_model_policy", "auto")).strip().lower() == "all"
     for entry in inputs:
         for variant in entry.get("variants", []):
             label = variant["label"]

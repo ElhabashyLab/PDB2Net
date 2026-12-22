@@ -23,12 +23,22 @@ ORIGINAL = "asymmetric_unit"
 
 
 def model_policy(config):
-    value = config.get("structure_model_policy", "first")
+    value = config.get("structure_model_policy", "auto")
     value = value.strip().lower() if isinstance(value, str) else ""
-    if value not in ("first", "all") and not re.fullmatch(r"[1-9][0-9]{0,8}", value):
+    if value not in ("auto", "first", "all") and not re.fullmatch(r"[1-9][0-9]{0,8}", value):
         raise InputValidationError("INVALID_STRUCTURE_MODEL_POLICY",
-                                   "Choose first, all or a positive model position as a string.")
+                                   "Choose auto, first, all or a positive model position as a string.")
     return value
+
+
+def auto_model_position(info):
+    """The declared serial has already been resolved to a unique file position."""
+    return (info.get("representative") if info.get("nmr") else None) or 1
+
+
+def matches_prepared_model(config, info):
+    policy = model_policy(config)
+    return policy == "auto" or (policy == "first" and auto_model_position(info) == 1)
 
 
 def assembly_policy(config):
@@ -150,17 +160,21 @@ def _pdb_definitions(structure, text):
 
 def read_coordinates(structure, block, text, *, original_only=False):
     numbers = [model.num for model in structure]
-    nmr = "NMR" in str(dict(structure.info).get("_exptl.method", "")).upper()
+    methods = ([gemmi.cif.as_string(v) for v in block.find_values("_exptl.method")] if block is not None
+               else [dict(structure.info).get("_exptl.method", "")])
+    nmr = any(re.search(r"\bNMR\b", method, re.I) for method in methods)
     representative = None
     supplied = block is not None and bool(block.find_mmcif_category("_pdbx_chain_remapping."))
     if nmr:
         if block is not None:
-            reported = [gemmi.cif.as_string(v) for v in block.find_values("_pdbx_nmr_representative.conformer_id")]
+            reported = [gemmi.cif.as_string(v).strip() for v in block.find_values("_pdbx_nmr_representative.conformer_id")]
         else:
-            reported = re.findall(r"^REMARK 210 +BEST REPRESENTATIVE CONFORMER IN THIS ENSEMBLE\s*:\s*(\d+)", text, re.M)
-        if len(reported) == 1 and re.fullmatch(r"[0-9]{1,9}", reported[0]):
+            reported = [v.strip() for v in re.findall(
+                r"^REMARK 210 +BEST REPRESENTATIVE CONFORMER IN THIS ENSEMBLE[ \t]*:(.*)$", text, re.M
+            )]
+        if len(reported) == 1 and re.fullmatch(r"\+?[0-9]{1,9}", reported[0]):
             serial = int(reported[0])
-            if numbers.count(serial) == 1:
+            if serial > 0 and numbers.count(serial) == 1:
                 representative = numbers.index(serial) + 1
     info = {"model_numbers": numbers, "nmr": nmr, "representative": representative,
             "supplied_assembly": supplied, "default": None, "assemblies": []}

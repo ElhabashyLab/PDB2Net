@@ -18,7 +18,7 @@
     "protein_nucleic_acid_min_all_atom_contacts": 1,
     "nucleic_acid_min_all_atom_contacts": 1
   },
-  "structure_model_policy": "first",
+  "structure_model_policy": "auto",
   "structure_assembly_policy": "auto",
   "taxonomy_path": "",
   "workers": { "parsing": "auto", "blast_threads": "auto" },

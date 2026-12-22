@@ -64,7 +64,9 @@ from .protein_network import create_protein_network
 from .residue_types import NUCLEIC_ACID_TYPES, count_polymer_lengths
 from .structure_identity import StructureIdentity, identity_from_official_id
 from .taxonomy import configured_taxonomy
-from .coordinates import ORIGINAL, assembly_policy, model_policy, build_assemblies, select_coordinates, split_variants
+from .coordinates import (
+    ORIGINAL, assembly_policy, build_assemblies, matches_prepared_model, model_policy, select_coordinates, split_variants,
+)
 from .uniprot_matcher import (
     _search_policy_payload,
     _direct_uniprot_accession_for_structure,
@@ -210,6 +212,7 @@ def process_single_file(
             "pdb_id": identity.display_id,
             "structure_identity": identity.as_dict(),
             "structure": parsed["structure"],
+            "coordinates": parsed["coordinates"],
             "atom_occupancies": parsed.get("atom_occupancies", {}),
             "compact_atoms": parsed.get("source_expanded_bytes", 0) >= LARGE_CIF_BYTES,
         }
@@ -1118,7 +1121,7 @@ def _export_chain_networks(
     chain_dir: str,
 ) -> None:
     """Export chain interaction networks per PDB, including nodes-only cases."""
-    include_models = str(config.get("structure_model_policy", "first")).strip().lower() == "all"
+    include_models = str(config.get("structure_model_policy", "auto")).strip().lower() == "all"
     owners = {}
     groups = []
     for structure in combined_data:
@@ -1231,7 +1234,7 @@ def _config_snapshot(network_config: Dict[str, Any]) -> Dict[str, Any]:
         "network_annotations": network_annotation_config(),
         "distance_thresholds": config.get("distance_thresholds", {}),
         "interaction_filters": config.get("interaction_filters", {}),
-        "structure_model_policy": config.get("structure_model_policy", "first"),
+        "structure_model_policy": config.get("structure_model_policy", "auto"),
         "structure_assembly_policy": config.get("structure_assembly_policy", "auto"),
         "workers": config.get("workers", {}),
         "sequence_search_timeout_seconds": config.get("sequence_search_timeout_seconds"),
@@ -1430,9 +1433,8 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
                 raise InputValidationError("INVALID_STRUCTURE_FACTS", "Unknown prepared upload mapping.")
             original_provenance = make_provenance(payloads, prepared_provenance) if payloads else None
             profile = geometry_profile()
-            compatible = (config.get("structure_model_policy", "first") == "first"
-                          and all(config["distance_thresholds"][key] == profile[key]
-                                  for key in ("ca_radius", "all_atoms_radius")))
+            compatible = all(config["distance_thresholds"][key] == profile[key]
+                             for key in ("ca_radius", "all_atoms_radius"))
             for payload in payloads:
                 identity = payload["structure_identity"]["canonical_id"]
                 native = (native_sources or {}).get(identity)
@@ -1452,7 +1454,7 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
                     native = upload_native[identity]
                     replaced_paths.add(source)
                 else:
-                    if not compatible:
+                    if not compatible or not matches_prepared_model(config, payload["coordinates"]):
                         raise InputValidationError("STRUCTURE_PROFILE_UNSUPPORTED", "Prepared PDB inputs require the stored model policy and radii.")
                     extra_input_count += 1
                 materialized = _materialize_validated_facts(payload, native_source=native,

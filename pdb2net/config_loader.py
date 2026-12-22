@@ -355,7 +355,7 @@ def _postprocess(cfg: Dict[str, Any], os_key: str) -> None:
     if layout_mode != "python_fast":
         raise ConfigError("layout_mode must be 'python_fast'.")
     cfg["layout_mode"] = layout_mode
-    cfg.setdefault("structure_model_policy", "first")
+    cfg.setdefault("structure_model_policy", "auto")
     cfg.setdefault("structure_assembly_policy", "auto")
     diamond = _section(cfg, "diamond")
     diamond.setdefault("enabled", False)

@@ -54,7 +54,7 @@ def test_capabilities_json_reports_stable_server_contracts(capsys) -> None:
             "combined_chain_network",
             "combined_protein_network",
         ],
-        "structure_model_policies": ["first", "all"],
+        "structure_model_policies": ["auto", "first", "all"],
         "features": [
             "headless_cx2",
             "detailed_interactions",

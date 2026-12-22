@@ -11,6 +11,8 @@ from dataclasses import dataclass
 import re
 from typing import Any, Mapping
 
+from .reference_data import is_uniprot_accession
+
 
 LEGACY_PDB_ID_RE = re.compile(r"^[0-9][A-Za-z0-9]{3}$")
 EXTENDED_PDB_ID_RE = re.compile(r"^pdb_[A-Za-z0-9]{8}$", re.IGNORECASE)
@@ -100,10 +102,24 @@ class StructureIdentity:
         return self.canonical_id if self.source == "pdb" else f"{self.source}:{self.canonical_id}"
 
     @property
+    def alphafold_model(self) -> dict[str, str | int] | None:
+        """Keep the AlphaFold DB entry separate from the filename release."""
+        if self.source != "alphafold":
+            return None
+        match = re.fullmatch(r"(AF-([A-Z0-9]+(?:-[0-9]+)?)-F[1-9][0-9]*)-MODEL_V([1-9][0-9]{0,8})",
+                             self.canonical_id)
+        if match and is_uniprot_accession(match[2]):
+            return {"entry_id": match[1], "version": int(match[3])}
+        return None
+
+    @property
     def display_id(self) -> str:
         """Compact human-readable label without weakening the canonical key."""
         if self.legacy_id:
             return self.legacy_id.upper()
+        model = self.alphafold_model
+        if model:
+            return f"{model['entry_id']}-model_v{model['version']}"
         return self.label or self.canonical_id
 
     def as_dict(self) -> dict[str, str | None]:

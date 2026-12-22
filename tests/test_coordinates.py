@@ -139,6 +139,29 @@ def test_auto_requires_one_unambiguous_declaration(tmp_path, values):
     assert result["variants"][0]["models"] == [1]
 
 
+def test_alphafold_only_uses_version_for_matching_accession_isoform_and_fragment(tmp_path):
+    from pdb2net.file_parser import resolve_structure_identity
+
+    content = b"data_AF-P69905-2-F1\n_entry.id AF-P69905-2-F1\n"
+    identities = []
+    for version in [5, 6]:
+        path = tmp_path / f"AF-P69905-2-F1-model_v{version}.cif.gz"
+        path.write_bytes(gzip.compress(content))
+        identity, warnings, _ = resolve_structure_identity(str(path))
+        assert not warnings
+        assert identity.alphafold_model == {"entry_id": "AF-P69905-2-F1", "version": version}
+        identities.append(identity)
+    assert identities[0].key != identities[1].key
+    assert identities[0].display_id != identities[1].display_id
+    for other in ["AF-P69905-F1", "AF-P69905-2-F2", "AF-P69905-3-F1", "AF-P12345-2-F1"]:
+        path = tmp_path / f"{other}-model_v6.cif"
+        path.write_bytes(content)
+        identity, warnings, _ = resolve_structure_identity(str(path))
+        assert identity.display_id == "AF-P69905-2-F1"
+        assert identity.alphafold_model is None
+        assert warnings[0]["code"] == "STRUCTURE_FILENAME_ID_MISMATCH"
+
+
 def test_xxxx_content_identity(tmp_path):
     content = b"data_XXXX\n_entry.id XXXX\n"
     paths = [tmp_path / "8cta.cif", tmp_path / "copy.cif.gz", tmp_path / "8cta.mmcif"]

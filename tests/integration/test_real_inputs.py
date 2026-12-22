@@ -457,6 +457,11 @@ def test_real_file_through_public_cli(filename, tmp_path, data_files, reference_
         )
     if source.name.startswith(AF):
         assert summary["annotations"]["by_source"].get("direct_uniprot") == 1
+        item = summary["structure_inputs"][0]
+        assert item["identity"]["display_id"] == AF
+        assert item["alphafold"] == {"entry_id": "AF-P69905-F1", "version": 6}
+        assert item["variants"][0]["single_chain_models"] == [1]
+        assert not any(w["code"] == "STRUCTURE_FILENAME_ID_MISMATCH" for w in summary["warnings"])
 
 
 def test_1tup_pdb_mmcif_network_equivalence(tmp_path, data_files):

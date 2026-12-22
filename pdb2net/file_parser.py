@@ -632,6 +632,11 @@ def resolve_structure_identity(
     warnings: list[dict[str, Any]] = []
     if content_identity is not None:
         identity = content_identity
+        # The standard mmCIF entry lacks the release suffix present in both
+        # AlphaFold DB filenames. Keep it only for the exact same entry.
+        model = filename_identity.alphafold_model
+        if model and identity.source == "alphafold" and identity.canonical_id == model["entry_id"]:
+            identity = filename_identity
         if filename_identity.key != identity.key:
             warnings.append(
                 {

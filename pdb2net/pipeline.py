@@ -913,12 +913,15 @@ def _structure_input_summary(combined_data: List[Dict[str, Any]]) -> List[Dict[s
     summaries: List[Dict[str, Any]] = []
     for structure in combined_data:
         identity = structure.get("structure_identity", {})
+        model = (StructureIdentity.from_mapping(identity).alphafold_model
+                 if isinstance(identity, Mapping) and identity.get("source") == "alphafold" else None)
         summaries.append(
             {
                 "file": str(structure.get("file_path") or ""),
                 "identity": dict(identity) if isinstance(identity, Mapping) else {},
                 "format": str(structure.get("input_format") or "unknown"),
                 "kind": str(structure.get("input_kind") or "unknown"),
+                **({"alphafold": model} if model else {}),
                 **({"coordinates": structure["coordinates"], "variants": structure["variants"]}
                    if "variants" in structure else {}),
                 "embedded_annotation_counts": dict(

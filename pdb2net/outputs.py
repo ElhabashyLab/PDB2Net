@@ -627,6 +627,11 @@ def _public_input_metadata(internal_summary: Mapping[str, Any], *, success: bool
         if not isinstance(value, Mapping):
             continue
         fields = {"file", "identity", "format", "kind", "embedded_annotation_counts"}
+        if "alphafold" in value:
+            model = StructureIdentity.from_mapping(identities[index]).alphafold_model if index < len(identities) else None
+            if model is None or value["alphafold"] != model:
+                raise InputValidationError("INVALID_WEB_OUTPUT_CONTRACT", "Inconsistent AlphaFold model metadata.")
+            fields.add("alphafold")
         if set(value) not in (fields, fields | {"coordinates", "variants"}):
             raise InputValidationError(
                 "INVALID_WEB_OUTPUT_CONTRACT", "Structure input descriptor fields are invalid."
@@ -662,6 +667,8 @@ def _public_input_metadata(internal_summary: Mapping[str, Any], *, success: bool
         }
         if "coordinates" in value:
             public.update(coordinates=value["coordinates"], variants=value["variants"])
+        if "alphafold" in value:
+            public["alphafold"] = value["alphafold"]
         structures.append(public)
     if success:
         if not files or len(files) != len(identities) or len(files) != len(structures):

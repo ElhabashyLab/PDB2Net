@@ -403,6 +403,13 @@ a PDB file without it may need BLAST fallback. Normal reference-data requirement
 still apply. The [default real-file tests](docs/development.md#frozen-real-file-integration-tests)
 exercise these cases alongside complete NextGen files.
 
+For a standard name such as `AF-P69905-F1-model_v6.pdb` or its mmCIF
+equivalent, the same versioned identifier is shown in both formats. The
+summary separates the entry ID from the version indicated by the filename.
+Different releases and fragments retain distinct identities. Each entry
+and release can appear once per run. A single supported chain has no
+inter-chain contacts, even if its protein assignment is well established.
+
 Direct AlphaFold assignment respects the resolved content identity, existing
 SIFTS assignments and explicit mapping ambiguity. A conflicting AlphaFold-style
 filename cannot reclassify a nucleic-acid chain or replace another content

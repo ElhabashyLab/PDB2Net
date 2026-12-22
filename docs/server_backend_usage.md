@@ -250,6 +250,11 @@ count as one input. Inspect `config.structure_assembly_policy` and
 `config.structure_model_policy` for the request. The default `auto` selects a unique declared NMR representative or position 1. Read `variants[].models` for the actual positions and `coordinates.model_numbers` for their corresponding serial numbers. An explicit missing selection
 raises `ASSEMBLY_UNAVAILABLE` or `MODEL_UNAVAILABLE`. Invalid definitions and
 expansion limits raise `INVALID_ASSEMBLY` or `ASSEMBLY_LIMIT_EXCEEDED`.
+Optional `variants[].single_chain_models` lists positions with exactly one
+eligible chain. Inter-chain contacts are impossible at these positions.
+A standard versioned AlphaFold name supplies `structure_inputs[].alphafold`
+with `entry_id` and numeric `version` if consistent with the resolved identity.
+The version is a filename claim, independent of the selected coordinate model.
 
 Contract `3.2` retains `identities` and `structure_inputs` alongside annotation
 counts, reference identity/metadata, resource observations, and

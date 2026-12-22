@@ -1,7 +1,7 @@
 """Resolve model positions and deposited biological assemblies before measuring contacts."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 import itertools
 import math
@@ -381,8 +381,12 @@ def select_coordinates(structure, config, *, include_alternatives=False):
             label += "_assembly" + key if key is not None else "_original"
         if model.isdigit():
             label += "_model" + model
-        positions = sorted({c["model_index"] for c in chains})
+        counts = Counter(c["model_index"] for c in chains)
+        positions = sorted(counts)
         variants.append({"id": key, "label": label, "models": positions})
+        single = [p for p in positions if counts[p] == 1]
+        if single:
+            variants[-1]["single_chain_models"] = single
         if model == "all":
             membership = defaultdict(set)
             for chain in chains:

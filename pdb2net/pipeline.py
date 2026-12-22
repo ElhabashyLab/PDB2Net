@@ -255,6 +255,18 @@ def process_single_file(
     processed["input_warnings"] = list(parsed.get("identity_warnings", [])) + list(
         parsed.get("embedded_annotations", {}).get("warnings", [])
     ) + contact_warnings + processed.get("input_warnings", [])
+    if parsed.get("pdb_uniprot_refs") and (hint := _direct_uniprot_accession_for_structure(processed)):
+        chain = processed["atom_data"][0]
+        refs = parsed["pdb_uniprot_refs"].get(chain.get("source_chain_id", chain["chain_id"]), set())
+        if refs and all(hint.split("-")[0] != ref.split("-")[0]
+                        or ("-" in hint and "-" in ref and hint != ref) for ref in refs):
+            chain["filename_accession_conflict"] = True
+            processed["input_warnings"].append({
+                "code": "UNIPROT_FILENAME_DBREF_MISMATCH",
+                "message": (f"{Path(file_path).name}: filename accession {hint} conflicts with the UniProt "
+                            f"DBREF for chain {chain['chain_id']}. The filename was ignored for annotation. "
+                            "Eligible sequences use sequence search."),
+            })
     processed["input_format"] = parsed["input_format"]
     processed["input_kind"] = parsed["input_kind"]
     processed["source_sha256"] = parsed.get("source_sha256")

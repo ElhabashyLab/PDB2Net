@@ -413,7 +413,10 @@ inter-chain contacts, even if its protein assignment is well established.
 Direct AlphaFold assignment respects the resolved content identity, existing
 SIFTS assignments and explicit mapping ambiguity. A conflicting AlphaFold-style
 filename cannot reclassify a nucleic-acid chain or replace another content
-identity. Unresolved protein chains continue through sequence-search fallback.
+identity. For PDB files, a valid UniProt DBREF for the selected chain that
+contradicts the filename blocks direct assignment. A warning records the
+conflict. DBREF alone cannot assign an ID. Unresolved protein chains continue
+through sequence-search fallback.
 
 Fallback sequence extraction and residue-based molecule typing use observed
 polymer residues, using the roles already assigned by Gemmi. Waters and

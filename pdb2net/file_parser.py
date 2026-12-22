@@ -21,7 +21,7 @@ from .input_contract import InputValidationError
 from .native_sources import atom_site_bounds, mmcif_native_taxids, pdb_native_taxids
 from .large_mmcif import LARGE_CIF_BYTES, read_atom_blocks
 from .network_annotations import extract_embedded_annotations
-from .reference_data import load_valid_pdb_ids as _load_valid_pdb_ids
+from .reference_data import is_uniprot_accession, load_valid_pdb_ids as _load_valid_pdb_ids
 from .structure_identity import (
     EXTENDED_PDB_ID_RE,
     LEGACY_PDB_ID_RE,
@@ -517,6 +517,33 @@ def _content_identity_claims(
     return claims
 
 
+def _pdb_uniprot_references(text):
+    """Read legacy DBREF accessions only as a check on filename hints."""
+    refs = {}
+    pending = None
+    for match in re.finditer(r"^DBREF[ 12].*$", text, re.M):
+        line = match[0]
+        record, chain = line[:6], line[12:13].strip()
+        uniprot = line[26:32].strip().upper() == "UNP"
+        if record == "DBREF1":
+            pending = line[7:13] if uniprot else None
+            continue
+        if record == "DBREF " and uniprot and line[33:41].strip():
+            # Some writers exceed the original eight columns for isoforms.
+            # Never turn a truncated prefix into a different valid accession.
+            accession = line[33:].split(maxsplit=1)[0]
+        elif record == "DBREF2" and pending == line[7:13]:
+            accession = line[18:40]
+        else:
+            pending = None
+            continue
+        pending = None
+        accession = accession.strip().upper()
+        if chain and is_uniprot_accession(accession):
+            refs.setdefault(chain, set()).add(accession)
+    return refs
+
+
 def _local_identity(file_path: str, content_value: str | None = None) -> StructureIdentity:
     stem = (content_value or _structure_stem(file_path)).strip() or "STRUCTURE"
     source = "alphafold" if re.match(r"^AF[-_]", stem, flags=re.IGNORECASE) else "local"
@@ -765,6 +792,8 @@ def parse_structure_input(
         "source_expanded_bytes": len(payload),
         "atom_occupancies": occupancies,
         "structure_identity": identity.as_dict(),
+        "pdb_uniprot_refs": (_pdb_uniprot_references(text)
+                             if input_format == "pdb" and identity.source != "pdb" else {}),
         "identity_warnings": warnings,
         "identity_claims": claims,
         "native_taxids": mmcif_native_taxids(block) if block is not None else pdb_native_taxids(text),

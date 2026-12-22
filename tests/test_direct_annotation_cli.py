@@ -10,6 +10,34 @@ import sys
 import pytest
 
 
+def test_split_dbref_must_refer_to_same_entry_and_chain():
+    from pdb2net.file_parser import _pdb_uniprot_references
+
+    record = "DBREF1 XXXX A    1   142  UNP\nDBREF2 XXXX B     A0A0B4J2D5"
+    assert not _pdb_uniprot_references(record)
+
+
+@pytest.mark.parametrize("record,blocked", [
+    ("DBREF  XXXX A    1   142  UNP    P69905", False),
+    ("DBREF  XXXX A    1   142  UNP    P69905-2", True),
+    ("DBREF  XXXX A    1   142  UNP    P69905-12   NAME", True),
+    ("DBREF  XXXX A    1   142  UNP             Q9Y490", False),
+    ("DBREF  XXXX B    1   142  UNP    Q9Y490", False),
+    ("DBREF  XXXX A    1   142  PDB    Q9Y490", False),
+    ("DBREF  XXXX A    1   142  UNP    BAD", False),
+    ("DBREF1 XXXX A    1   142  UNP\nDBREF2 XXXX A     A0A0B4J2D5", True),
+])
+def test_dbref_blocks_only_a_conflicting_hint_for_the_selected_chain(tmp_path, record, blocked):
+    from pdb2net.pipeline import process_single_file
+    from pdb2net.uniprot_matcher import _direct_uniprot_accession_for_structure
+
+    path = tmp_path / "AF-P69905-1-F1-model_v6.pdb"
+    path.write_text(record + "\nATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 20.00           C  \nEND\n")
+    structure = process_single_file(str(path))
+    assert _direct_uniprot_accession_for_structure(structure) == (None if blocked else "P69905-1")
+    assert bool(structure["input_warnings"]) == blocked
+
+
 @pytest.mark.parametrize(
     ("kind", "residue", "atom", "element", "sifts", "expected_id"),
     [

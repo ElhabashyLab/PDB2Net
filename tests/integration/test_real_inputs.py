@@ -498,6 +498,15 @@ def test_renamed_alphafold_is_annotated(extension, tmp_path, data_files):
     assert summary["annotations"]["by_source"].get(expected) == 1
 
 
+def test_wrong_alphafold_pdb_filename_uses_real_sequence_search(tmp_path, data_files):
+    root = tmp_path / "conflict"
+    summary = run(root, [(data_files[AF + ".pdb"], "AF-Q9Y490-F1-model_v6.pdb")])
+    assert [w["code"] for w in summary["warnings"]] == ["UNIPROT_FILENAME_DBREF_MISMATCH"]
+    assert summary["annotations"]["by_source"] == {"blastp_swissprot": 1}
+    nodes, _ = chain_export(root, summary)
+    assert [node["uniprot_id"] for node in nodes] == ["P69905"]
+
+
 def test_conflict_and_duplicate_inputs_are_diagnostic_only(tmp_path, data_files):
     for label, files, code in [
         ("conflict", [data_files["123456.cif"]], "CONFLICTING_STRUCTURE_IDENTITY"),

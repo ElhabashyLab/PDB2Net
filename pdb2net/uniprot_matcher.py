@@ -634,7 +634,8 @@ def _direct_uniprot_accession_for_structure(structure: Dict[str, Any]) -> Option
         return None
     chain = chains[0]
     if (
-        chain.get("external_sifts_status") == "ambiguous_external_mapping"
+        chain.get("filename_accession_conflict")
+        or chain.get("external_sifts_status") == "ambiguous_external_mapping"
         or chain.get("embedded_uniprot_status") == "ambiguous_multi_mapping"
         and chain.get("annotation_source") == "embedded_sifts"
     ):

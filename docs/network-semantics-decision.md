@@ -6,18 +6,45 @@ they are not affinity, normalized interface size or independent evidence counts.
 
 ## Supplied coordinates and model policy
 
-Raw runs analyze the supplied coordinates. Recognizing biological-assembly
-operators does not create additional coordinate copies, select an assembly or
-remove crystal contacts. A prepared assembly can be used when its intended
-chains have usable, unique identifiers. The fixed offline store uses asymmetric
-units; prepared-input analysis builds networks from those coordinates without
-generating biological assemblies.
+Choose assemblies and models independently. The defaults are
+`structure_assembly_policy: "auto"` and `structure_model_policy: "first"`.
 
-`first` is the default model policy. `all` calculates within-model contacts only,
-qualifies chain identities by model and produces separate per-model chain
-networks. Both protein-output options are rejected before analysis under `all`.
-Reported model numbers are enumeration positions, not necessarily source MODEL
-serial numbers.
+| Assembly choice | Coordinates |
+| --- | --- |
+| `auto` | Deposited assembly 1, otherwise the first listed definition. Use supplied coordinates for NMR, recognized remapped assemblies and files without definitions. |
+| `asymmetric_unit` | Supplied coordinates, including any transformations already applied by the file producer. |
+| An exact ID such as `"2"` | Only this assembly. IDs are local to the source entry. |
+| `all` | One result per deposited assembly. Combined outputs are incompatible with this choice. |
+
+For example, 8CTA contains 16 chains in the asymmetric unit and four chains
+in each of four biological assemblies. By default only A–D contribute to its
+network. Graph connectivity alone cannot identify the intended complex.
+A deposited assembly is a structural interpretation. Individual edges remain
+geometric contacts.
+
+PDB REMARK 350 and mmCIF assembly generators determine membership and copies.
+mmCIF uses label asym IDs before projection onto author chains. Operator
+products act right to left as specified by the [wwPDB dictionary](https://mmcif.wwpdb.org/dictionaries/mmcif_pdbx_v50.dic/Items/_pdbx_struct_assembly_gen.oper_expression.html).
+A copied chain retains its original annotation key. Additional copies get
+distinct labels and expose their source and operator in the chain graph.
+For files with only the placeholder `XXXX`, the identity uses the expanded
+file digest. A readable filename prefix does not establish a PDB or UniProt ID.
+
+Model positions start at 1 in file order. Use `first`, one quoted position,
+or `all` for separate chain networks. An ensemble contains alternative
+coordinate sets. No geometric edges cross models or assemblies. Both protein
+projections require a single model. Combined chains may still connect
+different inputs by identity when selecting all models of one assembly.
+Original model numbers and any uniquely identified NMR representative are
+recorded in the run summary. The selection never silently changes to that
+representative. Models without usable chains can leave gaps in the output.
+
+Missing explicit selections and malformed operations fail with diagnostics.
+Expansion is bounded per input at 256 definitions, 50,000 chain instances,
+2,000,000 atom positions per assembly and across independent expansions,
+and 2,000,000 candidate chain pairs. Choose a smaller assembly or original
+coordinates if a limit applies. Prepared analysis requires matching facts
+and the first model.
 
 ## Four output views
 

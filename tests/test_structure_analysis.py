@@ -124,6 +124,7 @@ def test_network_formats_raw_and_prepared_keep_web_contract(tmp_path, settings):
         assert manifest["config"]["network_formats"] == settings["network_formats"]
         assert manifest["outputs"]["interaction_csv_files"] == []
         assert manifest["counts"]["network_files"] == 8
+        assert len(manifest["structure_inputs"][0]["variants"][0]["files"]) == 8
         assert all(Path(file).is_file() for file in manifest["outputs"]["network_files"])
         graph = read_graphml(Path(output.chain_dir, "Chain_Interaction_Network_4HHB.graphml"))
         assert len(graph.nodes) == 4 and len(graph.edges) == 5
@@ -136,6 +137,7 @@ def test_network_formats_raw_and_prepared_keep_web_contract(tmp_path, settings):
         assert file.read_bytes().replace(b"4hhb.pdb", b"pdb:pdb_00004hhb") == Path(prepared.chain_dir, file.name).read_bytes()
     web = json.loads((tmp_path / "web/summary.json").read_text())
     assert web["interactions"] == [] and len(web["networks"]) == 2
+    assert set(web["structure_inputs"][0]["variants"][0]["files"]) == {Path(f).name for f in web["networks"]}
     assert all(f.suffix == ".cx2" for f in (tmp_path / "web/networks").iterdir())
 
 
@@ -377,7 +379,7 @@ def test_prepared_public_provenance_matches_facts_and_rejects_forged_source(tmp_
     web = tmp_path / 'web'
     analyze_prepared([facts], settings, provenance=provenance, web_output_dir=str(web))
     summary = json.loads((web/'summary.json').read_text())
-    assert summary['output_contract_version'] == '3.1'
+    assert summary['output_contract_version'] == "3.2"
     assert summary['prepared_inputs'] == provenance
     forged = copy.deepcopy(provenance)
     forged['entries'][0]['source_sha256'] = '0'*64

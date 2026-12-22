@@ -230,7 +230,8 @@ You can override individual settings via ENV:
 | `PDB2NET_PP_MIN_ALL_ATOM_CONTACTS` | `interaction_filters.protein_protein_min_all_atom_contacts` |
 | `PDB2NET_PNA_MIN_ALL_ATOM_CONTACTS` | `interaction_filters.protein_nucleic_acid_min_all_atom_contacts` |
 | `PDB2NET_NA_MIN_ALL_ATOM_CONTACTS` | `interaction_filters.nucleic_acid_min_all_atom_contacts` |
-| `PDB2NET_STRUCTURE_MODEL_POLICY` | `structure_model_policy` (`first` or `all`) |
+| `PDB2NET_STRUCTURE_MODEL_POLICY` | `structure_model_policy` (`first`, `all` or a position such as `"17"`) |
+| `PDB2NET_STRUCTURE_ASSEMBLY_POLICY` | `structure_assembly_policy` (`auto`, `asymmetric_unit`, `all` or a deposited ID) |
 
 ## Examples:
 
@@ -256,8 +257,7 @@ For automated webserver jobs, keep `open_in_cytoscape: false`, set
 `structure_model_policy: "first"` unless you intentionally want all models from
 multi-model structures represented as separate chain nodes.
 
-For `"all"`, disable both protein-network outputs; they require the first-model
-policy. For example:
+For model selection `"all"`, disable both protein-network outputs. They require a single model.
 
 ```json
 {
@@ -540,11 +540,31 @@ style and technical layout attraction are independent of this value. When
 analyzing contact topology, filter by `interaction` to exclude identity links;
 a zero weight alone does not exclude them from unweighted graph statistics.
 
-PDB2Net analyzes supplied coordinates. It does not generate assembly/symmetry
-partners or determine whether a crystal contact is biologically relevant.
-Already expanded coordinates can be analyzed when their chains have unique
-identifiers within the selected model. Prepared-input analysis also uses supplied
-asymmetric-unit geometry and does not build biological assemblies.
+### Choosing coordinates
+
+The default `structure_assembly_policy: "auto"` uses biological assembly 1 or
+the first listed assembly if ID 1 is absent. NMR entries, recognized assembly
+downloads and inputs without assembly definitions use supplied coordinates.
+Choose `"asymmetric_unit"` to reproduce the earlier behavior on original files.
+An expanded file cannot recover chains omitted from its source.
+
+For example, to analyze the second assembly and the first model, set these keys
+in your JSON configuration.
+
+```json
+{
+  "structure_assembly_policy": "2",
+  "structure_model_policy": "first"
+}
+```
+
+Use a case-sensitive assembly ID or `"all"` for separate outputs per assembly.
+Disable combined outputs for all assemblies. The CLI disables inherited base
+defaults for this choice. Explicit combined selections are rejected.
+For one model, use a quoted position such as `"17"` in file order. Each setting
+applies to every selected input. Missing explicit selections fail with a
+diagnostic. See [coordinate selection](docs/network-semantics-decision.md)
+for copies, NMR ensembles, limits and result metadata.
 
 With `structure_model_policy: "all"`, per-structure chain networks are exported
 separately for each model; no geometric contacts cross model boundaries.

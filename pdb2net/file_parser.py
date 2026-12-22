@@ -16,6 +16,7 @@ import gemmi
 
 from .atom_metadata import occupancy_overrides
 from .config_loader import config
+from .coordinates import read_coordinates
 from .input_contract import InputValidationError
 from .native_sources import mmcif_native_taxids, pdb_native_taxids
 from .network_annotations import extract_embedded_annotations
@@ -506,7 +507,7 @@ def _content_identity_claims(
                 continue
             fixed = line[62:66].strip() if len(line) >= 66 else ""
             if fixed:
-                add("PDB_HEADER", fixed, require_official=True)
+                add("PDB_HEADER", fixed, require_official=fixed.upper() != "XXXX")
                 continue
             tokens = line.split()
             candidate = tokens[-1] if tokens and _official_identity_candidate(tokens[-1]) else ""
@@ -525,6 +526,7 @@ def resolve_structure_identity(
     file_path: str,
     *,
     text: str | None = None,
+    source_digest: str | None = None,
     block: Any | None = None,
     expected_signature: FileSignature | None = None,
     expected_sha256: str | None = None,
@@ -532,6 +534,7 @@ def resolve_structure_identity(
 ) -> tuple[StructureIdentity, list[dict[str, Any]], list[dict[str, Any]]]:
     """Resolve every content claim, rejecting conflicts and warning on filenames."""
     extension = _structure_extension(file_path)
+    payload = None
     if text is None:
         payload, _ = read_validated_structure_bytes(
             file_path,
@@ -577,7 +580,7 @@ def resolve_structure_identity(
     local_claims = [
         str(claim["value"])
         for claim in claims
-        if claim.get("source") in {"data_block", "_entry.id"} and not claim.get("identity")
+        if claim.get("source") in {"data_block", "_entry.id", "PDB_HEADER"} and not claim.get("identity")
     ]
     normalized_local = {value.casefold() for value in local_claims}
     if content_identity is not None and normalized_local:
@@ -592,6 +595,11 @@ def resolve_structure_identity(
             "CONFLICTING_STRUCTURE_IDENTITY",
             f"Structure content contains conflicting identity claims ({details}).",
         )
+    if normalized_local == {"xxxx"}:
+        from .artifact_names import portable_artifact_stem
+        digest = source_digest or hashlib.sha256(payload if payload is not None else text.encode()).hexdigest()
+        label = portable_artifact_stem(_structure_stem(file_path))
+        return StructureIdentity("local", "sha256-" + digest, label=label + "-" + digest[:12]), [], claims
     if content_identity is None and local_claims:
         content_identity = _local_identity(file_path, local_claims[0])
 
@@ -662,6 +670,7 @@ def parse_structure_input(
     expected_signature: FileSignature | None = None,
     expected_sha256: str | None = None,
     maximum_expanded_bytes: int | None = None,
+    original_only: bool = True,
 ) -> Dict[str, Any]:
     """Parse exactly one validated structure and retain enriched-mmCIF data."""
     before = input_file_signature(file_path)
@@ -708,7 +717,8 @@ def parse_structure_input(
         embedded = extract_embedded_annotations(block)
     # Match read_structure(): one author chain per model, retaining all parts.
     structure.merge_chain_parts()
-    identity, warnings, claims = resolve_structure_identity(file_path, text=text, block=block)
+    digest = hashlib.sha256(payload).hexdigest()
+    identity, warnings, claims = resolve_structure_identity(file_path, text=text, block=block, source_digest=digest)
     structure.setup_entities()
     occupancies = occupancy_overrides(structure, text=text, block=block, file_path=file_path)
     after = input_file_signature(file_path)
@@ -716,7 +726,8 @@ def parse_structure_input(
         _raise_changed(file_path)
     return {
         "structure": structure,
-        "source_sha256": hashlib.sha256(payload).hexdigest(),
+        "source_sha256": digest,
+        "coordinates": read_coordinates(structure, block, text, original_only=original_only),
         "source_expanded_bytes": len(payload),
         "atom_occupancies": occupancies,
         "structure_identity": identity.as_dict(),

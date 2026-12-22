@@ -530,6 +530,9 @@ def generate_nodes_from_atom_data(atom_data, pdb_id=None):
                 "nt_len": nt_len,
                 "node_kind": "chain",
             }
+        if "assembly_id" in chain:
+            node.update(assembly_id=chain["assembly_id"], source_chain_id=chain["source_chain_id"],
+                        assembly_operator=chain["operator"])
         if chain.get("embedded_annotation_source"):
             node["embedded_annotation_source"] = str(chain["embedded_annotation_source"])
         if chain.get("embedded_uniprot_status"):

@@ -143,10 +143,11 @@ def test_missing_chain_id_in_later_model_obeys_model_selection(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("extension", ["pdb", "cif"])
-def test_assembly_metadata_does_not_generate_coordinate_chains(tmp_path, monkeypatch, extension):
+def test_original_coordinates_preserve_supplied_chains(tmp_path, monkeypatch, extension):
     from pdb2net import file_parser, pipeline
 
     monkeypatch.setitem(pipeline.config, "structure_model_policy", "first")
+    monkeypatch.setitem(pipeline.config, "structure_assembly_policy", "asymmetric_unit")
     text = "HEADER".ljust(62) + "1ABC\n"
     text += "REMARK 350 BIOMOLECULE: 1\nREMARK 350 APPLY THE FOLLOWING TO CHAINS: A\n"
     for operation in (1, 2):

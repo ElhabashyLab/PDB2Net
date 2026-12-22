@@ -50,6 +50,7 @@ from .network_annotations import (
     network_annotation_config,
 )
 from .outputs import (
+    MAX_WEB_ARTIFACTS,
     RunOutputPaths,
     collect_generated_outputs,
     collect_web_outputs,
@@ -64,6 +65,7 @@ from .protein_network import create_protein_network
 from .residue_types import NUCLEIC_ACID_TYPES, count_polymer_lengths
 from .structure_identity import StructureIdentity, identity_from_official_id
 from .taxonomy import configured_taxonomy
+from .coordinates import ORIGINAL, assembly_policy, model_policy, build_assemblies, select_coordinates, split_variants
 from .uniprot_matcher import (
     _search_policy_payload,
     _direct_uniprot_accession_for_structure,
@@ -85,7 +87,6 @@ NETWORK_OUTPUT_FIELDS = (
     "combined_chain_network",
     "combined_protein_network",
 )
-STRUCTURE_MODEL_POLICIES = ("first", "all")
 ALL_MODEL_FORBIDDEN_NETWORKS = (
     "protein_per_pdb",
     "combined_protein_network",
@@ -177,6 +178,7 @@ def process_single_file(
     expected_signature: FileSignature | None = None,
     expected_sha256: str | None = None,
     maximum_expanded_bytes: int | None = None,
+    *, prepare: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Process a single PDB/mmCIF file end-to-end for the parsing stage."""
     if pdb_id_override:
@@ -189,8 +191,9 @@ def process_single_file(
                 identity = StructureIdentity("local", str(pdb_id_override))
     else:
         identity = None
+    policy = assembly_policy(config)
     parsed = parse_structure_input(
-        file_path,
+        file_path, original_only=not prepare and policy == ORIGINAL,
         expected_signature=expected_signature,
         expected_sha256=expected_sha256,
         maximum_expanded_bytes=maximum_expanded_bytes,
@@ -234,6 +237,10 @@ def process_single_file(
             chain["_negative_occupancy_checked"] = True
     contact_warnings.extend(occupancy_warnings)
     processed["atom_data"] = retained_chains
+    if retained_chains:
+        build_assemblies(processed, parsed, policy, prepare=prepare)
+        if not prepare:
+            select_coordinates(processed, config)
     annotation_cfg = network_annotation_config()
     apply_embedded_annotations(
         processed["atom_data"],
@@ -244,7 +251,7 @@ def process_single_file(
     processed["identity_claims"] = parsed.get("identity_claims", [])
     processed["input_warnings"] = list(parsed.get("identity_warnings", [])) + list(
         parsed.get("embedded_annotations", {}).get("warnings", [])
-    ) + contact_warnings
+    ) + contact_warnings + processed.get("input_warnings", [])
     processed["input_format"] = parsed["input_format"]
     processed["input_kind"] = parsed["input_kind"]
     processed["source_sha256"] = parsed.get("source_sha256")
@@ -330,18 +337,15 @@ def _validate_analysis_config() -> None:
             "layout_mode must be 'python_fast'.",
         )
 
-    policy = config.get("structure_model_policy", "first")
-    if not isinstance(policy, str) or policy.strip().lower() not in STRUCTURE_MODEL_POLICIES:
-        raise InputValidationError(
-            "INVALID_STRUCTURE_MODEL_POLICY",
-            "structure_model_policy must be 'first' or 'all'.",
-        )
-    policy = policy.strip().lower()
+    policy = model_policy(config)
+    if assembly_policy(config) == "all" and (networks["combined_chain_network"] or networks["combined_protein_network"]):
+        raise InputValidationError("COMBINED_NETWORKS_UNSUPPORTED_FOR_ALL_ASSEMBLIES",
+                                   "Choose a single assembly or disable combined networks.")
     if policy == "all" and any(networks.get(field) for field in ALL_MODEL_FORBIDDEN_NETWORKS):
         raise InputValidationError(
             "PROTEIN_NETWORKS_UNSUPPORTED_FOR_ALL_MODELS",
             "Protein networks cannot be generated when structure_model_policy='all'; "
-            "select model-separated chain networks or use the first model.",
+            "select model-separated chain networks or choose one model.",
         )
 
     thresholds = config.get("distance_thresholds")
@@ -906,6 +910,8 @@ def _structure_input_summary(combined_data: List[Dict[str, Any]]) -> List[Dict[s
                 "identity": dict(identity) if isinstance(identity, Mapping) else {},
                 "format": str(structure.get("input_format") or "unknown"),
                 "kind": str(structure.get("input_kind") or "unknown"),
+                **({"coordinates": structure["coordinates"], "variants": structure["variants"]}
+                   if "variants" in structure else {}),
                 "embedded_annotation_counts": dict(
                     structure.get("embedded_annotation_counts")
                     if isinstance(structure.get("embedded_annotation_counts"), Mapping)
@@ -1075,6 +1081,18 @@ def _resource_summary(
     }
 
 
+def _check_web_output_count(structures, used=0):
+    """Check guaranteed outputs early. Optional and combined files are checked after export."""
+    chain = config["networks"]["chain_per_pdb"]
+    detailed = bool(config.get("export_detailed_interactions"))
+    for structure in structures:
+        for variant in structure.get("variants", []):
+            used += (len(variant["models"]) if chain else 0) + int(detailed)
+    if used > MAX_WEB_ARTIFACTS:
+        raise InputValidationError("TOO_MANY_WEB_ARTIFACTS", "Web output exceeds the 1,000-artifact limit.")
+    return used
+
+
 def _measure_and_export_contacts(structures, distances_dir, budget, timings):
     """Release each structure's trees before measuring the next one."""
     results = []
@@ -1105,7 +1123,7 @@ def _export_chain_networks(
             chains, edges = models.setdefault(index, ([], []))
             chains.append(chain)
             owners[chain["unique_chain_id"]] = (chain["_parent_structure_key"], index, edges)
-        groups.append((structure["pdb_id"], models))
+        groups.append((structure["pdb_id"], structure.get("output_id", structure["pdb_id"]), models))
 
     # Append in input order, including for previously prepared structures.
     for edge in results:
@@ -1116,10 +1134,10 @@ def _export_chain_networks(
         key, model, bucket = source
         if int(edge.get("model_index", 1)) == model and (not edge.get("structure_key") or edge["structure_key"] == key):
             bucket.append(edge)
-    for pdb_id, models in groups:
+    for pdb_id, output_id, models in groups:
         for model_index, (model_chains, model_results) in sorted(models.items()):
             nodes_data = generate_nodes_from_atom_data(model_chains, pdb_id)
-            network_title = f"{CHAIN_NETWORK_TITLE}_{pdb_id}"
+            network_title = f"{CHAIN_NETWORK_TITLE}_{output_id}"
             if include_models:
                 network_title += f"_model{model_index}"
             create_cytoscape_network(
@@ -1139,6 +1157,20 @@ def _export_network_outputs(
     timings: PipelineTimings,
 ) -> List[Dict[str, Any]]:
     """Run the configured network export stages and accumulate timings."""
+    if any(len(s.get("variants", [])) > 1 for s in combined_data):
+        # Multi-assembly jobs never combine results, even for overlapping subsets.
+        by_key = {}
+        for edge in results:
+            by_key.setdefault(edge["structure_key"], []).append(edge)
+        for structure in combined_data:
+            edges = by_key.get(structure["structure_identity"]["key"], [])
+            for variant, accepted in split_variants(structure, edges):
+                _export_network_group([variant], accepted, network_config, output_paths, timings)
+        return []
+    return _export_network_group(combined_data, results, network_config, output_paths, timings)
+
+
+def _export_network_group(combined_data, results, network_config, output_paths, timings):
     graph_limits = _combined_graph_limits()
     skipped_outputs: List[Dict[str, Any]] = []
 
@@ -1194,6 +1226,7 @@ def _config_snapshot(network_config: Dict[str, Any]) -> Dict[str, Any]:
         "distance_thresholds": config.get("distance_thresholds", {}),
         "interaction_filters": config.get("interaction_filters", {}),
         "structure_model_policy": config.get("structure_model_policy", "first"),
+        "structure_assembly_policy": config.get("structure_assembly_policy", "auto"),
         "workers": config.get("workers", {}),
         "sequence_search_timeout_seconds": config.get("sequence_search_timeout_seconds"),
         "resource_limits": config.get("resource_limits", {}),
@@ -1418,6 +1451,7 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
                     extra_input_count += 1
                 materialized = _materialize_validated_facts(payload, native_source=native,
                                                  use_embedded_sifts=network_annotation_config()["use_embedded_sifts"])
+                select_coordinates(materialized, config)
                 if source is not None:
                     materialized["file_path"] = source
                 prepared_payloads.append(payload)
@@ -1456,6 +1490,7 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
         results: List[Dict[str, Any]] = []
         processing_batches = 0
         parsing_workers_used = 0
+        web_count = _check_web_output_count(prepared_data) if web_output_dir else 0
         seen_chain_ids: dict[str, str] = {}
         signatures_by_path = {
             path: signature
@@ -1552,6 +1587,8 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
             if not batch_data:
                 continue
 
+            if web_output_dir:
+                web_count = _check_web_output_count(batch_data, web_count)
             _register_unique_chain_ids(batch_data, seen_chain_ids)
 
             start_time = time.time()

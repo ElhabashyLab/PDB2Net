@@ -126,8 +126,8 @@ def test_all_zero_remains_excluded_without_false_negative_warning(tmp_path):
         prepare_structure(path)
 
 
-def test_profile_stays_equal_to_existing_published_profile():
-    assert profile_id() == '4470c9971dfecf118c832a80b62f0dbab3e4d37c1a33a02a9cca9cd3c3c4fc7c'
+def test_assembly_profile_cannot_reuse_published_asymmetric_unit_facts():
+    assert profile_id() != '4470c9971dfecf118c832a80b62f0dbab3e4d37c1a33a02a9cca9cd3c3c4fc7c'
 
 
 @pytest.mark.integration

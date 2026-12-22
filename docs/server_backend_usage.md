@@ -187,7 +187,7 @@ iterators; network-only requests do not need those iterators.
 
 ## Output Contract
 
-The current output contract is **3.1**. `prepared_inputs` is a required top-level
+The current output contract is **3.2**. `prepared_inputs` is a required top-level
 field: null for fully raw/failed runs, otherwise provenance for the reused subset described in
 [prepared structures](prepared_structures.md#public-contracts-and-provenance).
 The former `references.precomputed_store` block is removed. `references.manifest_id`
@@ -215,7 +215,7 @@ The local manifest and run summary list each selected network file in
 defaults to `["cx2"]`. Detailed atom tables remain in `interaction_csv_files`.
 When publishing networks with `--web-output-dir`, include `cx2` in the list.
 Additional formats stay in the local run directory. The web output contract
-remains 3.1 and carries only CX2 networks and the optional atom tables.
+is 3.2 and carries only CX2 networks and the optional atom tables.
 
 When `--web-output-dir` is provided, PDB2Net also creates a stable
 user-facing structure:
@@ -239,7 +239,19 @@ interaction tables. If publication fails partway through, Core removes the
 partial copies created by that attempt; internal run artifacts remain available
 for diagnosis.
 
-Contract `3.1` retains `identities` and `structure_inputs` alongside annotation
+The `biological_assemblies` and `model_position` capabilities identify support
+for [coordinate selection](network-semantics-decision.md). Successful inputs
+carry `coordinates` and `variants` in `structure_inputs`. Each variant has a
+deposited ID (null for original coordinates), output label, usable model
+positions and a `files` mapping from generated basenames to `chain`, `protein`,
+`contacts` or the integer position of a model-specific chain graph. Only serve
+files listed by the corresponding artifact list. Multiple variants still
+count as one input. Inspect `config.structure_assembly_policy` and
+`config.structure_model_policy` for the request. An explicit missing selection
+raises `ASSEMBLY_UNAVAILABLE` or `MODEL_UNAVAILABLE`. Invalid definitions and
+expansion limits raise `INVALID_ASSEMBLY` or `ASSEMBLY_LIMIT_EXCEEDED`.
+
+Contract `3.2` retains `identities` and `structure_inputs` alongside annotation
 counts, reference identity/metadata, resource observations, and
 `skipped_outputs`. Combined graphs
 over the configured node or edge cap are listed in `skipped_outputs` and
@@ -252,7 +264,7 @@ the exact defaults or advanced settings used for a job.
 The four network projections and their model restrictions are described in the
 [README](../README.md#what-the-four-network-outputs-mean). Cross-file `identity`
 links carry zero geometric contact count; they still contribute to the number
-of exported edges in artifact metadata. These count fields retain their meaning in summary contract `3.1`. Interpret contact analyses using the edge type, not merely a positive
+of exported edges in artifact metadata. These count fields retain their meaning in summary contract `3.2`. Interpret contact analyses using the edge type, not merely a positive
 or zero weight.
 
 ### File exclusions and result status

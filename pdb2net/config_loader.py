@@ -180,6 +180,7 @@ def _apply_env_overrides(cfg: Dict[str, Any]) -> None:
         "PDB2NET_OPEN_IN_CYTOSCAPE": ("open_in_cytoscape", _bool_from_env),
         "PDB2NET_EXPORT_DETAILED_INTERACTIONS": ("export_detailed_interactions", _bool_from_env),
         "PDB2NET_DIAMOND_ENABLED": ("diamond.enabled", _bool_from_env),
+        "PDB2NET_STRUCTURE_ASSEMBLY_POLICY": ("structure_assembly_policy", str),
         "PDB2NET_STRUCTURE_MODEL_POLICY": ("structure_model_policy", str),
         "PDB2NET_REFERENCE_MANIFEST_ID": ("reference_manifest_id", str),
         "PDB2NET_SEQUENCE_SEARCH_TIMEOUT_SECONDS": ("sequence_search_timeout_seconds", _search_timeout_from_env),
@@ -355,6 +356,7 @@ def _postprocess(cfg: Dict[str, Any], os_key: str) -> None:
         raise ConfigError("layout_mode must be 'python_fast'.")
     cfg["layout_mode"] = layout_mode
     cfg.setdefault("structure_model_policy", "first")
+    cfg.setdefault("structure_assembly_policy", "auto")
     diamond = _section(cfg, "diamond")
     diamond.setdefault("enabled", False)
     if not isinstance(diamond["enabled"], bool):
@@ -408,13 +410,20 @@ def load_config(*, explicit_file: str | os.PathLike[str] | None = None) -> Dict[
 
     # Merge in order
     cfg: Dict[str, Any] = {}
+    explicit_networks = set()
     for path, strict in candidates:
         part = _read_json(path, strict=strict)
+        if path != candidates[0][0] and isinstance(part.get("networks"), dict):
+            explicit_networks.update(part["networks"])
         _deep_merge(cfg, part)
 
     # Environment values have the highest file-independent priority. Normalize
     # paths and derived defaults only after every layer has been applied.
     _apply_env_overrides(cfg)
+    if cfg.get("structure_assembly_policy") == "all" and isinstance(cfg.get("networks"), dict):
+        for field in ("combined_chain_network", "combined_protein_network"):
+            if field not in explicit_networks:
+                cfg["networks"][field] = False
     _postprocess(cfg, os_key)
 
     if _verbose_enabled():

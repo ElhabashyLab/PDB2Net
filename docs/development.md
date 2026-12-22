@@ -194,8 +194,10 @@ summed weights, linked components and identity links with zero contact count.
 They preserve the independent tests of geometry and annotation rather than
 substituting for them. Layout regression compares identity links against the
 historical raw weight 1000 through the ordinary weighted layout path. Existing
-model tests remain authoritative; small PDB/mmCIF assembly-metadata cases verify
-that recognizing operators does not generate additional coordinate chains.
+model tests remain authoritative. Frozen historical examples explicitly use
+`asymmetric_unit`. `tests/test_coordinates.py` checks the new default, separate
+assembly and model selection, independent symmetry coordinates, malformed
+operators, content placeholders and prepared contact exports.
 
 Raw-run exclusion regressions are in `tests/test_input_exclusions.py`. They
 compare a mixed-input run with a valid-only control, check complete reports and

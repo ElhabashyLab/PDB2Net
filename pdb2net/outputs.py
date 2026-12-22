@@ -131,6 +131,29 @@ def write_runtime_analysis(
         handle.write("\n===============================\n")
 
 
+def _variant_files(inputs, generated, config):
+    """Bind the actual portable filenames to coordinate selections, including shortened IDs."""
+    from .artifact_names import portable_artifact_stem
+
+    networks = {Path(p).name for p in generated.get("network_files", [])}
+    tables = {Path(p).name for p in generated.get("interaction_csv_files", [])}
+    multi = str(config.get("structure_model_policy", "first")).strip().lower() == "all"
+    for entry in inputs:
+        for variant in entry.get("variants", []):
+            label = variant["label"]
+            table = portable_artifact_stem(label + "_detailed_interactions") + ".csv"
+            files = {}
+            if table in tables:
+                files[table] = "contacts"
+            for kind, prefix in (("chain", "Chain_Interaction_Network_"), ("protein", "Protein_Network_")):
+                for number in variant["models"] if multi and kind == "chain" else [None]:
+                    stem = portable_artifact_stem(prefix + label + (f"_model{number}" if number else ""))
+                    for suffix in (".cx2", ".graphml", "_nodes.csv", "_edges.csv"):
+                        if stem + suffix in networks:
+                            files[stem + suffix] = number or kind
+            variant["files"] = files
+
+
 def write_run_manifest(
     manifest_file: str,
     *,
@@ -156,6 +179,7 @@ def write_run_manifest(
 ) -> None:
     """Write an additive per-run manifest for webserver/job tracking."""
     generated = dict(generated_outputs or collect_generated_outputs(output_paths))
+    _variant_files(structure_inputs or [], generated, config_snapshot)
     counts = {
         "input_files": len(input_files),
         **dict(generated.get("counts", {})),
@@ -345,6 +369,7 @@ def _public_config(value: object) -> dict[str, Any]:
         "distance_thresholds",
         "interaction_filters",
         "structure_model_policy",
+        "structure_assembly_policy",
         "export_detailed_interactions",
         "sequence_search_timeout_seconds",
     )
@@ -601,7 +626,8 @@ def _public_input_metadata(internal_summary: Mapping[str, Any], *, success: bool
     for index, value in enumerate(raw_structures):
         if not isinstance(value, Mapping):
             continue
-        if set(value) != {"file", "identity", "format", "kind", "embedded_annotation_counts"}:
+        fields = {"file", "identity", "format", "kind", "embedded_annotation_counts"}
+        if set(value) not in (fields, fields | {"coordinates", "variants"}):
             raise InputValidationError(
                 "INVALID_WEB_OUTPUT_CONTRACT", "Structure input descriptor fields are invalid."
             )
@@ -634,6 +660,8 @@ def _public_input_metadata(internal_summary: Mapping[str, Any], *, success: bool
             "kind": input_kind,
             "embedded_annotation_counts": dict(counts),
         }
+        if "coordinates" in value:
+            public.update(coordinates=value["coordinates"], variants=value["variants"])
         structures.append(public)
     if success:
         if not files or len(files) != len(identities) or len(files) != len(structures):
@@ -716,7 +744,7 @@ def collect_web_outputs(
         "interaction_csv_files": [],
         "runtime_analysis": None,
     }
-    # Web contract 3.1 carries original CX2 only. Other formats stay in the local run.
+    # The web contract carries original CX2 only. Other formats stay in the local run.
     network_sources = [Path(path) for path in generated["network_files"] if path.endswith(".cx2")]
     interaction_sources = [Path(path) for path in generated["interaction_csv_files"]]
     artifact_sources = network_sources + interaction_sources
@@ -776,6 +804,10 @@ def collect_web_outputs(
             raise InputValidationError("WEB_ARTIFACT_TOTAL_TOO_LARGE", "Web artifacts exceed the aggregate size limit.")
         copied_networks = [entry["path"] for entry in network_artifacts]
         copied_interactions = [entry["path"] for entry in interaction_artifacts]
+        published = {p.name for p in (*copied_network_paths, *copied_interaction_paths)}
+        for entry in structure_inputs:
+            for variant in entry.get("variants", []):
+                variant["files"] = {name: kind for name, kind in variant["files"].items() if name in published}
         internal_counts = internal_summary.get("counts") if isinstance(internal_summary.get("counts"), Mapping) else {}
         from .structure_facts import validate_prepared_provenance
         provenance = validate_prepared_provenance(internal_summary.get("prepared_inputs")) if success else None

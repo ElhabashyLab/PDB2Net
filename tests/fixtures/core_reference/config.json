@@ -23,6 +23,7 @@
     "nucleic_acid_min_all_atom_contacts": 1
   },
   "structure_model_policy": "first",
+  "structure_assembly_policy": "asymmetric_unit",
   "workers": {
     "parsing": 2,
     "blast_threads": 1

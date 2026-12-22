@@ -11,6 +11,7 @@ from collections import Counter
 
 import gemmi
 
+from .coordinates import ID, MAX_ASSEMBLIES, ORIGINAL
 from .contracts import STRUCTURE_FACTS_SCHEMA_VERSION
 from .data_processor import PARSER_SEMANTICS
 from .distances import INTERACTION_PIPELINE_VERSION
@@ -40,7 +41,7 @@ def geometry_profile():
         "parser": PARSER_SEMANTICS, "gemmi": gemmi.__version__,
         "contacts": INTERACTION_PIPELINE_VERSION,
         "sequence_type_policy": "polymer-residues-v2", "length_policy": "polymer-length-v4",
-        "source_scope": "asymmetric_unit", "structure_model_policy": "first",
+        "source_scope": "original_and_assemblies_v1", "structure_model_policy": "first",
         "ca_radius": 12.0, "all_atoms_radius": 5.0,
     }
 
@@ -62,10 +63,37 @@ def _integer(value, minimum=0):
     return type(value) is int and value >= minimum
 
 
+def _validate_coordinates(info):
+    _require(isinstance(info, dict) and set(info) == {
+        "model_numbers", "representative", "nmr", "supplied_assembly", "default", "assemblies"
+    }, "Invalid coordinate metadata.")
+    numbers, representative = info["model_numbers"], info["representative"]
+    _require(isinstance(numbers, list) and numbers and all(type(n) is int for n in numbers)
+             and type(info["nmr"]) is bool and type(info["supplied_assembly"]) is bool
+             and (representative is None or (info["nmr"] and _integer(representative, 1)
+                                             and representative <= len(numbers))), "Invalid model metadata.")
+    definitions = info["assemblies"]
+    _require(isinstance(definitions, list) and len(definitions) <= MAX_ASSEMBLIES
+             and not (info["supplied_assembly"] and definitions), "Invalid assembly list.")
+    groups = {}
+    for entry in definitions:
+        _require(isinstance(entry, dict) and set(entry) == {"id", "origin", "chains", "independent"}
+                 and _text(entry["id"], 64) and ID.fullmatch(entry["id"])
+                 and entry["id"] not in ("auto", ORIGINAL, "all") and entry["id"] not in groups
+                 and _text(entry["origin"], 160) and type(entry["independent"]) is bool
+                 and isinstance(entry["chains"], list) and 0 < len(entry["chains"]) <= MAX_CHAINS
+                 and all(_text(c) for c in entry["chains"])
+                 and len(set(entry["chains"])) == len(entry["chains"]), "Invalid assembly members.")
+        groups[entry["id"]] = entry
+    default = None if info["nmr"] or not groups else ("1" if "1" in groups else next(iter(groups)))
+    _require(info["default"] == default, "Invalid default assembly.")
+    return groups
+
+
 def validate_facts(value):
     """Validate the complete scientific payload before annotation mutates a copy."""
     fields = {"schema_version", "producer_version", "profile", "profile_id", "structure_identity",
-              "source_sha256", "source_expanded_bytes", "input_format", "input_kind", "warnings", "chains", "pairs"}
+              "source_sha256", "source_expanded_bytes", "input_format", "input_kind", "warnings", "chains", "pairs", "coordinates"}
     _require(isinstance(value, dict) and set(value) == fields, "Structure fields are invalid.")
     _require(value["schema_version"] == STRUCTURE_FACTS_SCHEMA_VERSION, "Unsupported structure facts schema.")
     _require(value["profile"] == geometry_profile() and value["profile_id"] == profile_id(), "Structure profile is incompatible.")
@@ -85,13 +113,24 @@ def validate_facts(value):
     for warning in warnings:
         _require(isinstance(warning, dict) and set(warning) == {"code", "message"}
                  and _text(warning["code"], 128) and _text(warning["message"], 4000), "Warning is invalid.")
+    groups = _validate_coordinates(value["coordinates"])
+    members = {None: set(), **{k: set() for k, v in groups.items() if v["independent"]}}
     chains = value["chains"]
     _require(isinstance(chains, list) and 0 < len(chains) <= MAX_CHAINS, "Chain count is invalid.")
     lookup = {}
     for chain in chains:
-        _require(isinstance(chain, dict) and set(chain) == CHAIN_FIELDS, "Chain fields are invalid.")
+        copies = {"assembly_id", "operator", "source_chain_id"}
+        _require(isinstance(chain, dict) and set(chain) in (CHAIN_FIELDS, CHAIN_FIELDS | copies), "Chain fields are invalid.")
+        display = identity.display_id
+        if "assembly_id" in chain:
+            key = chain["assembly_id"]
+            _require(_text(key, 64) and key in members and _text(chain["operator"])
+                     and _text(chain["source_chain_id"]) and chain["source_chain_id"] in members[None],
+                     "Invalid assembly copy.")
+            display += ":assembly" + key
         _require(_text(chain["chain_id"]) and chain["chain_id"].strip() == chain["chain_id"], "Chain ID is invalid.")
-        expected = ChainIdentity(identity.key, identity.display_id, chain["chain_id"], 1)
+        members[chain.get("assembly_id")].add(chain["chain_id"])
+        expected = ChainIdentity(identity.key, display, chain["chain_id"], 1)
         try:
             _require(ChainIdentity.from_mapping(chain["chain_identity"]) == expected, "Chain identity is inconsistent.")
         except (TypeError, ValueError, AttributeError) as exc:
@@ -107,7 +146,11 @@ def validate_facts(value):
         _require(isinstance(seq, str) and len(seq) <= 10_000_000 and re.fullmatch(r"[A-Z]*", seq) is not None, "Structural sequence is invalid.")
         _require(chain["structure_molecule_type"] in ("Unknown", "Protein", "DNA", "RNA", "DNA/RNA", "Nucleic Acid"), "Structural type is invalid.")
         _require(isinstance(chain["embedded_annotations"], dict), "Embedded evidence must be an object.")
-        validate_embedded_annotations(chain, chain["chain_id"], error_code="INVALID_STRUCTURE_FACTS")
+        validate_embedded_annotations(chain, chain.get("source_chain_id", chain["chain_id"]), error_code="INVALID_STRUCTURE_FACTS")
+    for key, definition in groups.items():
+        labels = set(definition["chains"])
+        _require(labels == members[key] if definition["independent"] else labels <= members[None],
+                 "Assembly refers to inconsistent chains.")
     pairs = value["pairs"]
     _require(isinstance(pairs, list) and len(pairs) <= MAX_PAIRS, "Pair count is invalid.")
     seen = set()
@@ -115,6 +158,7 @@ def validate_facts(value):
         _require(isinstance(pair, dict) and set(pair) == {"chain_a", "chain_b", "all_atoms_count", "ca_neighbors"}, "Pair fields are invalid.")
         a, b = pair["chain_a"], pair["chain_b"]
         _require(isinstance(a, str) and isinstance(b, str) and a in lookup and b in lookup and a != b, "Pair endpoint is invalid.")
+        _require(lookup[a].get("assembly_id") == lookup[b].get("assembly_id"), "Cross-assembly contact.")
         key = tuple(sorted((a, b)))
         _require(key not in seen, "Duplicate chain pair.")
         seen.add(key)
@@ -135,14 +179,15 @@ def _materialize_validated_facts(value, *, use_embedded_sifts, native_source):
     taxids = validated_taxids(value, native_source)
     chains = copy.deepcopy(value["chains"])
     for chain in chains:
-        if chain["chain_id"] in taxids:
-            chain["native_taxid"] = taxids[chain["chain_id"]]
+        source = chain.get("source_chain_id", chain["chain_id"])
+        if source in taxids:
+            chain["native_taxid"] = taxids[source]
         chain.update(molecule_name="UNKNOWN", molecule_type="UNKNOWN", uniprot_id=None)
-    apply_embedded_annotations(chains, {"by_chain": {c["chain_id"]: c["embedded_annotations"] for c in chains}},
+    apply_embedded_annotations(chains, {"by_chain": {c["chain_id"]: c["embedded_annotations"] for c in chains if "assembly_id" not in c}},
                                use_embedded_sifts=use_embedded_sifts)
     return {
         "pdb_id": identity["display_id"], "file_path": "pdb:" + identity["canonical_id"],
-        "structure_identity": dict(identity), "atom_data": chains,
+        "structure_identity": dict(identity), "atom_data": chains, "coordinates": value["coordinates"],
         "input_format": value["input_format"], "input_kind": value["input_kind"],
         "input_warnings": copy.deepcopy(value["warnings"]),
         "embedded_annotation_counts": embedded_annotation_counts(chains),

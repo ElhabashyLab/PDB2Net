@@ -59,6 +59,7 @@ class StructureIdentity:
     source: str
     canonical_id: str
     legacy_id: str | None = None
+    label: str | None = None
 
     def __post_init__(self) -> None:
         source = str(self.source or "").strip().lower()
@@ -68,6 +69,11 @@ class StructureIdentity:
             raise ValueError("Structure identity source is unsupported.")
         if not canonical:
             raise ValueError("Structure canonical ID must not be empty.")
+        if self.label is not None and not (
+            source == "local" and re.fullmatch(r"sha256-[a-f0-9]{64}", canonical)
+            and isinstance(self.label, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,180}-" + canonical[7:19], self.label)
+        ):
+            raise ValueError("Invalid local content label.")
         if source == "pdb":
             canonical = canonical_pdb_id(canonical)
             encoded_legacy = legacy_pdb_id(canonical)
@@ -98,7 +104,7 @@ class StructureIdentity:
         """Compact human-readable label without weakening the canonical key."""
         if self.legacy_id:
             return self.legacy_id.upper()
-        return self.canonical_id
+        return self.label or self.canonical_id
 
     def as_dict(self) -> dict[str, str | None]:
         return {
@@ -113,6 +119,7 @@ class StructureIdentity:
     def from_mapping(cls, value: Mapping[str, Any]) -> "StructureIdentity":
         return cls(
             source=str(value.get("source") or "local"),
+            label=(value.get("display_id") if value.get("source") == "local" and value.get("display_id") != value.get("canonical_id") else None),
             canonical_id=str(value.get("canonical_id") or value.get("key") or ""),
             legacy_id=str(value["legacy_id"]) if value.get("legacy_id") else None,
         )

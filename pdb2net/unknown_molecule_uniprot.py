@@ -260,7 +260,7 @@ def process_molecule_info(
                 if value and value not in aliases:
                     aliases.append(value)
         for chain in structure_data["atom_data"]:
-            chain_id = chain["chain_id"]
+            chain_id = chain.get("source_chain_id", chain["chain_id"])
             details = _determine_molecule_info_details(
                 pdb_id,
                 chain_id,

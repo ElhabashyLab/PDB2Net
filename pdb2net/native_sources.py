@@ -85,7 +85,7 @@ def native_source_record(facts, taxids):
         "version": 1,
         "pdb_id": facts["structure_identity"]["canonical_id"],
         "source_sha256": facts["source_sha256"],
-        "taxids": {c["chain_id"]: taxids[c["chain_id"]] for c in facts["chains"] if c["chain_id"] in taxids},
+        "taxids": {c["chain_id"]: taxids[c["chain_id"]] for c in facts["chains"] if "assembly_id" not in c and c["chain_id"] in taxids},
     }
 
 

@@ -7,6 +7,7 @@ import time
 
 from . import __version__, pipeline
 from .config_loader import activate_config, config as active_config
+from .coordinates import select_coordinates
 from .contact_atoms import ContactView, count_contacts, unique_contacts
 from .detailed_results_exporter import DetailedInteractionBudget, export_detailed_interactions
 from .distances import chain_pairs, select_interaction
@@ -105,7 +106,12 @@ def _analyze_prepared_batch(payloads, materialized, output_paths, contact_source
         lookup = {chain["unique_chain_id"]: chain for chain in structure["atom_data"]}
         edges = []
         for pair in payload["pairs"]:
-            edge = select_interaction(structure, lookup[pair["chain_a"]], lookup[pair["chain_b"]],
+            if pair["chain_a"] not in lookup or pair["chain_b"] not in lookup:
+                continue
+            left, right = lookup[pair["chain_a"]], lookup[pair["chain_b"]]
+            if "_memberships" in left and left["_memberships"].isdisjoint(right["_memberships"]):
+                continue
+            edge = select_interaction(structure, left, right,
                                       pair["all_atoms_count"], pair["ca_neighbors"])
             if edge is not None:
                 edges.append(edge)
@@ -135,7 +141,7 @@ def prepare_structure(source, profile=None, contact_sink=None, *, native_source_
     maximum = limits["max_single_input_bytes"]
     if maximum is not None and signature[2] > maximum:
         raise InputValidationError("INPUT_FILE_BYTES_LIMIT_EXCEEDED", "Structure source exceeds its byte limit.")
-    structure = pipeline.process_single_file(source, expected_signature=signature,
+    structure = pipeline.process_single_file(source, prepare=True, expected_signature=signature,
                                              maximum_expanded_bytes=limits["max_single_input_expanded_bytes"])
     if structure["structure_identity"]["source"] != "pdb":
         raise InputValidationError("INVALID_STRUCTURE_FACTS", "Preparation requires an official PDB identity.")
@@ -146,6 +152,8 @@ def prepare_structure(source, profile=None, contact_sink=None, *, native_source_
     chains = []
     for raw in structure["atom_data"]:
         chain = {key: raw[key] for key in CHAIN_FIELDS if key in raw}
+        if "assembly_id" in raw:
+            chain.update(assembly_id=raw["assembly_id"], source_chain_id=raw["source_chain_id"], operator=raw["operator"])
         aa, nt = count_polymer_lengths(raw["residues"])
         chain.update(structure_sequence=extract_sequence_from_parsed_data(raw),
                      structure_molecule_type=classify_molecule_type(raw), aa_len=aa, nt_len=nt,
@@ -180,17 +188,17 @@ def prepare_structure(source, profile=None, contact_sink=None, *, native_source_
         "source_expanded_bytes": structure["source_expanded_bytes"],
         "input_format": structure["input_format"], "input_kind": structure["input_kind"],
         "warnings": [{k: w[k] for k in ("code", "message")} for w in structure["input_warnings"]],
-        "chains": chains, "pairs": pairs,
+        "coordinates": structure["coordinates"], "chains": chains, "pairs": pairs,
     })
     if native_source_sink is not None:
         native_source_sink(native_source_record(facts, {
-            c["chain_id"]: c["native_taxid"] for c in structure["atom_data"] if c.get("native_taxid")
+            c.get("source_chain_id", c["chain_id"]): c["native_taxid"] for c in structure["atom_data"] if c.get("native_taxid")
         }))
     return facts
 
 
 def analyze_prepared(structures, config, output_paths=None, contact_sources=None, provenance=None, *,
-                     native_sources=None, web_output_dir=None):
+                     native_sources=None, web_output_dir=None, include_alternatives=False):
     """Annotate validated facts anew and export through the ordinary Core writers.
 
     Each contact source is a zero-argument iterator factory, keyed by canonical
@@ -237,8 +245,11 @@ def analyze_prepared(structures, config, output_paths=None, contact_sources=None
                 payload, use_embedded_sifts=annotation_config["use_embedded_sifts"],
                 native_source=(native_sources or {}).get(identity),
             ))
+            select_coordinates(materialized[-1], config, include_alternatives=include_alternatives)
         if not payloads:
             raise InputValidationError("NO_PARSEABLE_STRUCTURES", "No prepared inputs were supplied.")
+        if web_output_dir:
+            pipeline._check_web_output_count(materialized)
         provenance = prepared_provenance(payloads, provenance)
         output_paths = output_paths or create_run_output_paths(active_config["output_path"])
         detailed = bool(active_config.get("export_detailed_interactions"))

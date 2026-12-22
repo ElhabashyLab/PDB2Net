@@ -23,6 +23,7 @@ import gemmi
 from typing import Any, Dict, List
 
 from .config_loader import config
+from .coordinates import model_policy
 from .atom_metadata import atom_key
 from .input_contract import InputValidationError
 from .residue_types import AMINO_ACIDS, DNA_RESIDUES, POLYMER_MOLECULE_TYPES, RNA_RESIDUES, normalize_residue_name
@@ -96,13 +97,16 @@ def process_structure(structure_data: Dict[str, Any]) -> Dict[str, Any]:
         for entity in getattr(structure, "entities", []) for subchain in entity.subchains
     }
 
-    model_policy = str(config.get("structure_model_policy", "first")).strip().lower()
-    models = list(structure)
-    if model_policy != "all":
-        models = models[:1]
+    policy = model_policy(config)
+    models = list(enumerate(structure, 1))
+    if policy != "all":
+        position = 1 if policy == "first" else int(policy)
+        if policy != "first" and position > len(models):
+            raise InputValidationError("MODEL_UNAVAILABLE",
+                                       f"Requested model {position} is unavailable. The input has {len(models)} models.")
+        models = models[position - 1:position]
 
-    # Traverse the selected model(s) and chains in the structure.
-    for model_index, model in enumerate(models, start=1):
+    for model_index, model in models:
         for chain in model:
             chain_id = chain.name.strip()
             if not chain_id:
@@ -117,7 +121,7 @@ def process_structure(structure_data: Dict[str, Any]) -> Dict[str, Any]:
                 chain_id=chain_id,
                 model_index=model_index,
             )
-            unique_chain_id = chain_identity.node_id(include_model=model_policy == "all")
+            unique_chain_id = chain_identity.node_id(include_model=policy != "first")
             residues: List[Dict[str, Any]] = []
             is_valid_chain = False
 
@@ -150,6 +154,8 @@ def process_structure(structure_data: Dict[str, Any]) -> Dict[str, Any]:
                         "polymer_type": polymer_types.get(getattr(res, "subchain", ""), "Unknown"),
                         "atoms": atoms,
                     }
+                    if getattr(res, "subchain", ""):
+                        residue_record["subchain"] = res.subchain
                     insertion_code = getattr(res.seqid, "icode", "").strip()
                     if insertion_code:
                         residue_record["insertion_code"] = insertion_code

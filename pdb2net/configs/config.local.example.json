@@ -24,6 +24,7 @@
   },
   "layout_mode": "python_fast",
   "structure_model_policy": "first",
+  "structure_assembly_policy": "auto",
   "interaction_filters": {
     "protein_protein_min_ca_neighbors": 10,
     "protein_protein_min_all_atom_contacts": 1,

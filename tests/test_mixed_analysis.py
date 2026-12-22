@@ -73,7 +73,7 @@ def test_mixed_outputs_equal_raw_and_reuse_has_no_coordinate_parsing(tmp_path, s
     summary = json.loads((tmp_path / 'web/summary.json').read_text())
     assert summary['counts']['structures'] == summary['resources']['input']['files'] == 2
     assert [entry['pdb_id'] for entry in summary['prepared_inputs']['entries']] == ['pdb_00001bna']
-    assert summary['output_contract_version'] == '3.1'
+    assert summary['output_contract_version'] == "3.2"
 
 
 @pytest.mark.integration

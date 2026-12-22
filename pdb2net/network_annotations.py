@@ -377,10 +377,14 @@ def apply_embedded_annotations(
     if not isinstance(by_chain, Mapping):
         return
     for chain in chains:
-        chain_id = str(chain.get("chain_id") or "")
-        databases = by_chain.get(chain_id, {})
+        chain_id = str(chain.get("source_chain_id") or chain.get("chain_id") or "")
+        databases = chain.get("embedded_annotations", by_chain.get(chain_id, {}))
         if not isinstance(databases, Mapping) or not databases:
             continue
+        if "assembly_id" in chain and "residues" in chain:
+            labels = {res.get("subchain") for res in chain["residues"]}
+            databases = {db: [s for s in segments if s.get("label_asym_id") in labels]
+                         for db, segments in databases.items()}
         annotations = {
             database: _deduplicate_segments(segments)
             for database, segments in databases.items()

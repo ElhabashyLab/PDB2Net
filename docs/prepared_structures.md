@@ -8,7 +8,7 @@ annotation, contact selection and the normal network/CSV exporters.
 ## Preparation
 
 `prepare_structure(source, profile=None, contact_sink=None, *, native_source_sink=None)` parses one official
-PDB structure. It returns facts schema 1 and optionally sends each atom-contact
+PDB structure. It returns facts schema 2 and optionally sends each atom-contact
 row to a caller-provided callback. No external annotation references or search
 database are required. A callback failure aborts preparation; the caller must
 discard incomplete outputs and enforce its streaming byte/row limits.
@@ -20,7 +20,8 @@ table. Genuine SIFTS segment categories retain their 200,000-row ceiling.
 Large polymer tables therefore do not consume the annotation-segment budget.
 Scheme precedence, ambiguous mappings and atom-site fallback are unchanged.
 
-The fixed profile covers the asymmetric unit, first model, 5 Å polymer-heavy-atom
+The fixed profile covers the original coordinates and deposited assemblies
+of the first model, 5 Å polymer-heavy-atom
 contacts and 12 Å C-alpha neighbours, using the current occupancy and alternative
 site rules. Its identity includes parser/Gemmi, sequence/type, length and contact
 policies, and excludes reference generations, sequence-search policy and rendering.
@@ -32,20 +33,14 @@ the earlier policies are incompatible and must not be relabelled as current.
 Adapters need a new matching store generation built from source structures before
 using the new Core with prepared inputs. Existing readers may finish with their
 old Core and store; preserve that pair until the replacement is validated.
-The facts schema remains version 1. Sequence corrections alone do not change
-geometry, but both corrections deliberately change the complete profile so old
-results cannot be silently reused. Missing boundary contacts cannot be recovered
-from coordinate-free facts alone.
-
-The finite-negative-occupancy acceptance extension preserves the current profile.
-Previously successful inputs had no relevant negative positions; their selected
-atoms, geometry, sequences, lengths and warnings remain identical. Previously
-rejected inputs have no successful facts revision to invalidate. The new 2%
-per-model gate therefore does not relabel or migrate any earlier profile, and
-does not invalidate this profile's existing successful facts. New accepted facts
-retain the bounded omission warning in the existing `warnings` field; no schema
-or output-contract change is required. Update runtime and offline preparation to
-the same Core implementation before publishing such newly accepted entries.
+Facts schema 2 includes `coordinates` with original model numbers, the NMR
+flag, representative position, default assembly ID and assembly membership.
+Original chains and pairs are stored once. Whole-chain subsets reference them.
+Independent groups contain the extra chain instances and contacts needed for
+partial chains or transformed geometry. Their IDs separate contact streams
+even when author chain names recur. Existing schema 1 facts do not contain
+enough information to reconstruct copied chains. Preserve that generation
+for its original reader and build a separate generation from verified sources.
 
 Facts contain canonical structure/chain identities, observed-polymer search
 sequences, structural fallback types, polymer lengths, embedded source evidence,
@@ -105,7 +100,7 @@ explain how the separate taxonomy snapshot is applied.
 ## Analysis
 
 `analyze_prepared(structures, config, output_paths=None, contact_sources=None,
-provenance=None, *, native_sources=None, web_output_dir=None)` takes facts dictionaries and a complete
+provenance=None, *, native_sources=None, web_output_dir=None, include_alternatives=False)` takes facts dictionaries and a complete
 configuration snapshot. Keep all supplied records unchanged until the API call
 returns, including records yielded by generators in mixed runs. Core validates
 facts before internal reuse. Run it in a dedicated process with one immutable
@@ -117,6 +112,13 @@ eligible BLAST/optional DIAMOND fallback. The shared contact selector then
 applies current molecule types and minimum counts. It uses the ordinary CX2,
 CSV, output-limit and diagnostic writers. Different model policies or radii
 are rejected because the stored measurements cannot answer them exactly.
+
+The normal assembly policy applies to prepared structures. Offline consumers
+can request `include_alternatives=True` with `auto` and per-structure networks
+to publish the default, original and available assembly views together.
+A variant's `equivalent` IDs share exactly the same ordered chain identities
+and can point to its artifacts. Explicit user selection of all assemblies
+always produces separate outputs.
 
 For detailed output, `contact_sources` maps each canonical PDB ID to a
 zero-argument iterator factory. The full contact stream is validated, while
@@ -130,12 +132,12 @@ payloads, not a directory layout, archive downloader or persistence service.
 
 ## Public contracts and provenance
 
-Package `0.2.0rc6` advertises facts schema 1 through capability schema 4. The
+Package `0.2.0rc6` advertises facts schema 2 through capability schema 4. The
 CLI contract 3 provides `run` and `capabilities`; persistence is an external
 adapter responsibility. The former schema-3 Core store and its commands are
 removed, with no migration layer.
 
-Web-output contract 3.1 retains `prepared_inputs`. It is null for fully raw inputs and
+Web-output contract 3.2 retains `prepared_inputs`. It is null for fully raw inputs and
 failed reports. Prepared runs include facts schema, geometry profile, source
 hashes and revision IDs; an adapter can additionally supply a catalog ID and
 checked timestamp. Direct Python analysis without a catalog uses null for
@@ -177,12 +179,11 @@ inputs retain their strict validation and fixed geometry requirements. Duplicate
 structure identities are errors, not merged silently. Uploaded file diagnostics
 and original labels are retained.
 
-The `mixed_structure_analysis` capability advertises this API. In output 3.1,
+The `mixed_structure_analysis` capability advertises this API. In output 3.2,
 `prepared_inputs.entries` describes only the reused subset, in exported-input
 order; `identities` and `structure_inputs` still describe every processed input.
-The facts schema and geometry profile are unchanged, so this orchestration change
-requires no geometry rebuild. Annotation remains fresh for every invocation.
+Annotation remains fresh for every invocation.
 
 Web artifact publication allows up to 3 GiB per contact CSV, 512 MiB per network,
 and 3.5 GiB aggregate artifacts, in addition to configured streaming limits.
-CX2/CSV formats, contact rules and standalone raw-file processing are unchanged.
+Raw and prepared runs use the same coordinate selection and contact rules.

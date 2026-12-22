@@ -252,9 +252,11 @@ def chain_pairs(chains):
             raise InputValidationError("DUPLICATE_CHAIN_IDENTITY", "One chain identity describes different chains or models.")
     models = {}
     for chain in unique.values():
-        models.setdefault(chain.get("model_index", 1), []).append(chain)
+        models.setdefault((chain.get("assembly_id"), chain.get("model_index", 1)), []).append(chain)
     for model in models.values():
         for left, right in itertools.combinations(model, 2):
+            if "_memberships" in left and left["_memberships"].isdisjoint(right["_memberships"]):
+                continue
             if left["chain_id"] != right["chain_id"]:
                 yield left, right
 

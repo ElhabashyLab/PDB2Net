@@ -8,6 +8,7 @@ published atomically instead of being accumulated in a DataFrame.
 from __future__ import annotations
 
 import csv
+from contextlib import ExitStack
 from dataclasses import dataclass
 import io
 import os
@@ -211,7 +212,7 @@ def export_detailed_interactions(
     from .config_loader import config
 
     radius = float(config["distance_thresholds"]["all_atoms_radius"])
-    include_models = str(config.get("structure_model_policy", "first")).strip().lower() == "all"
+    include_models = str(config.get("structure_model_policy", "first")).strip().lower() != "first"
     active_budget = budget or DetailedInteractionBudget()
 
     chains_by_unique_id = {
@@ -220,11 +221,6 @@ def export_detailed_interactions(
 
     output_root = Path(run_output_path)
     output_root.mkdir(parents=True, exist_ok=True)
-    output_stem = portable_artifact_stem(
-        f"{pdb_id}{DETAILED_INTERACTION_FILENAME_SUFFIX}"
-    )
-    output_file = output_root / f"{output_stem}.csv"
-
     accepted = {(str(edge["chain_a"]), str(edge["chain_b"])): edge for edge in interactions}
 
     def measured_rows():
@@ -240,17 +236,28 @@ def export_detailed_interactions(
                        right.site[0], right.site[1], right.residue, right.atom_name, distance)
 
     rows = measured_rows() if contact_rows is None else contact_rows
-    with _AtomicBoundedCsvWriter(output_file, active_budget) as writer:
+    # Route each candidate once, even when several assemblies share a contact.
+    with ExitStack() as stack:
+        writers = {}
+        for variant in structure_data.get("variants") or [{"label": pdb_id, "id": None}]:
+            stem = portable_artifact_stem(variant["label"] + DETAILED_INTERACTION_FILENAME_SUFFIX)
+            writers[variant["id"]] = stack.enter_context(_AtomicBoundedCsvWriter(output_root / f"{stem}.csv", active_budget))
+        single = next(iter(writers.values())) if len(writers) == 1 else None
         for row in rows:
             a, b = row[:2]
             edge = accepted.get((a, b))
             if edge is None:
                 continue
             left, right = chains_by_unique_id[a], chains_by_unique_id[b]
-            writer.write((
+            values = (
                 pdb_id, a if include_models else str(left.get("chain_id") or ""), row[4], row[5],
                 b if include_models else str(right.get("chain_id") or ""), row[8], row[9], round(row[10], 2),
                 left.get("uniprot_id", "UNKNOWN"), right.get("uniprot_id", "UNKNOWN"),
                 edge.get("interaction_type", "AA"),
-            ))
+            )
+            if single is not None:
+                single.write(values)
+            else:
+                for key in left["_memberships"] & right["_memberships"]:
+                    writers[key].write(values)
     return active_budget

@@ -87,10 +87,14 @@ nucleic-acid pairs require at least one heavy-atom pair within 5 Å. The raw CLI
 supports configured thresholds and filters; the fixed prepared-input profile is described
 in [Prepared structures](prepared_structures.md).
 
-Only interchain contacts within the same model are calculated. `first` selects
-the first model; `all` keeps model-qualified chain identities without calculating
-contacts between models. Neither policy generates biological assemblies or
-applies AlphaFold confidence filtering.
+Contacts require different chains in the same model and assembly. The
+negative-occupancy fraction is assessed on each selected source model before
+subsetting or copying. Rigid transforms preserve unrounded coordinates until
+contact selection. Shared whole chains can reuse measured pairs and atom rows.
+Partial chains and copies use their own geometry. Each assembly selection uses
+its own contact table, with model-qualified labels for numbered or all-model
+selection. AlphaFold confidence filtering remains disabled. See the
+[coordinate policy](network-semantics-decision.md).
 
 Annotation sequences and displayed polymer lengths use observed residue records,
 not the occupancy-filtered contact view. Missing residues are not reconstructed.

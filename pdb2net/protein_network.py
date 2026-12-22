@@ -82,8 +82,10 @@ def create_protein_network(
     uniprot_pdb_to_uids: Dict[Tuple[str, str], Set[str]] = {}
     chain_to_pdb_id: Dict[str, str] = {}
 
+    output_ids = {}
     for structure in combined_data:
         pdb_id = structure["pdb_id"]
+        output_ids[pdb_id] = structure.get("output_id", pdb_id)
         file_path = str(structure.get("file_path") or "")
         file_label = basename(file_path) if file_path else pdb_id
         for chain in structure["atom_data"]:
@@ -318,7 +320,7 @@ def create_protein_network(
             # NEW: protein per-PDB folder
             create_cytoscape_network(
                 edges,
-                f"{PROTEIN_NETWORK_TITLE}_{pdb_id}",
+                f"{PROTEIN_NETWORK_TITLE}_{output_ids[pdb_id]}",
                 per_pdb_out,
                 nodes_data=nodes,
             )
@@ -331,7 +333,7 @@ def create_protein_network(
             # NEW: protein per-PDB folder
             create_cytoscape_network(
                 [],
-                f"{PROTEIN_NETWORK_TITLE}_{pdb_id}",
+                f"{PROTEIN_NETWORK_TITLE}_{output_ids[pdb_id]}",
                 per_pdb_out,
                 nodes_data=nodes,
             )

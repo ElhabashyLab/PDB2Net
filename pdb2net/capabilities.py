@@ -44,6 +44,8 @@ def capability_document() -> dict[str, Any]:
             "diamond_uniref90",
             "prepared_structure_analysis",
             "mixed_structure_analysis",
+            "biological_assemblies",
+            "model_position",
         ],
     }
 

@@ -3,9 +3,10 @@
 Assembly and numbered model selection require capabilities 4, CLI 3, output
 3.2 and facts 2. Verify raw and prepared geometry with the focused coordinate
 tests and the original-coordinate regression suite. The local Python 3.12
-suite passed 911 tests, including the independent 1A8O BIOMT checks,
+suite passed 912 tests, including the independent 1A8O BIOMT checks,
 the model/assembly selection matrix, large-file regressions, mutable-chain
-coordinate checks and exact query grouping across batches. An installed package reproduced the
+coordinate checks, exact query grouping across batches and contact-label
+validation at the text and length boundaries. An installed package reproduced the
 four separate 8CTA contact tables from raw and prepared inputs.
 
 The following measurements describe the earlier output 3.1 and facts 1 baseline.

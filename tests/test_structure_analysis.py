@@ -35,6 +35,21 @@ def test_prepared_sequences_preserve_rare_amino_acids_without_sources(tmp_path, 
     assert restored["aa_len"] == 4
 
 
+def test_contact_label_validation_preserves_unicode_and_control_boundaries():
+    facts = {"pairs": [{"chain_a": "A", "chain_b": "B", "all_atoms_count": 1}],
+             "profile": {"all_atoms_radius": 5.0}}
+    row = ["A", "B", "-7", "", "-7:GLY", "Cα", "0", "B", "0B:ALA", "X" * 512, 5.0]
+    assert list(validate_contacts(facts, [row])) == [row]
+    for index, value in [(2, "−7"), (3, "\x00"), (5, "A\x1f"), (7, "\x7f"), (9, ""),
+                         (9, "X" * 513), (9, None)]:
+        invalid = row.copy()
+        invalid[index] = value
+        if index == 2:
+            invalid[4] = f"{value}:GLY"
+        with pytest.raises(InputValidationError, match="INVALID_STRUCTURE_FACTS"):
+            list(validate_contacts(facts, [invalid]))
+
+
 def test_prepared_exact_boundary_contacts_survive_serialization(tmp_path, monkeypatch):
     from pdb2net.structure_facts import profile_id
     monkeypatch.setitem(config, "structure_model_policy", "first")

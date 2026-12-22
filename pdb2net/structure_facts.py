@@ -55,8 +55,15 @@ def _require(condition, message):
         raise InputValidationError("INVALID_STRUCTURE_FACTS", message)
 
 
+_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
+_RESIDUE_NUMBER = re.compile(r"-?[0-9]+")
+
+
 def _text(value, maximum=512, *, empty=False):
-    return isinstance(value, str) and (empty or bool(value)) and len(value) <= maximum and not any(ord(c) < 32 or ord(c) == 127 for c in value)
+    return (
+        isinstance(value, str) and (empty or bool(value))
+        and len(value) <= maximum and not _CONTROL_CHARACTER.search(value)
+    )
 
 
 def _integer(value, minimum=0):
@@ -205,11 +212,13 @@ def validate_contacts(facts, rows):
     previous = None
     for row in rows:
         _require(isinstance(row, (list, tuple)) and len(row) == 11, "Contact row is invalid.")
-        _require(all(_text(row[i], empty=i in (3, 7)) for i in range(10)), "Contact labels are invalid.")
+        for i in range(10):
+            if not _text(row[i], empty=i in (3, 7)):
+                raise InputValidationError("INVALID_STRUCTURE_FACTS", "Contact labels are invalid.")
         pair = (row[0], row[1])
         _require(pair in pairs, "Contact endpoints are invalid.")
         for number, insertion, label in ((row[2], row[3], row[4]), (row[6], row[7], row[8])):
-            _require(re.fullmatch(r"-?[0-9]+", number) is not None and label.startswith(number + insertion + ":"), "Contact residue identity is inconsistent.")
+            _require(_RESIDUE_NUMBER.fullmatch(number) is not None and label.startswith(number + insertion + ":"), "Contact residue identity is inconsistent.")
         distance = row[10]
         _require(type(distance) in (int, float) and math.isfinite(distance) and 0 <= distance <= facts["profile"]["all_atoms_radius"], "Contact distance is invalid.")
         key = (pairs[pair][0], (row[6], row[7], row[9]), (row[2], row[3], row[5]))

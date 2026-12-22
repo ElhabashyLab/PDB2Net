@@ -172,7 +172,25 @@ def _chain_column(block: Any, tag: str):
     return ()
 
 
-def _label_to_author_chains(block: Any) -> dict[str, tuple[str, ...]]:
+def add_atom_chain_mappings(block, mapped, previous_rows=0):
+    """Check the limit across the entire table, including when it is read in parts."""
+    labels = _chain_column(block, "_atom_site.label_asym_id")
+    authors = _chain_column(block, "_atom_site.auth_asym_id")
+    count = previous_rows + max(len(labels), len(authors))
+    if count > MAX_CHAIN_MAPPING_ROWS:
+        raise InputValidationError(
+            "STRUCTURE_ATOM_LIMIT_EXCEEDED",
+            "The mmCIF atom table exceeds the supported annotation-mapping limit.",
+        )
+    for label_raw, author_raw in zip(labels, authors):
+        label = _clean_chain_token(label_raw)
+        author = _clean_chain_token(author_raw)
+        if label and author:
+            mapped.setdefault(label, set()).add(author)
+    return count
+
+
+def _label_to_author_chains(block: Any, atom_mapped=None) -> dict[str, tuple[str, ...]]:
     scheme_mapped: dict[str, set[str]] = {}
     labels = _chain_column(block, "_pdbx_poly_seq_scheme.asym_id")
     authors = _chain_column(block, "_pdbx_poly_seq_scheme.pdb_strand_id")
@@ -187,19 +205,9 @@ def _label_to_author_chains(block: Any) -> dict[str, tuple[str, ...]]:
         author = _clean_chain_token(author_raw)
         if label and author:
             scheme_mapped.setdefault(label, set()).add(author)
-    atom_mapped: dict[str, set[str]] = {}
-    labels = _chain_column(block, "_atom_site.label_asym_id")
-    authors = _chain_column(block, "_atom_site.auth_asym_id")
-    if max(len(labels), len(authors)) > MAX_CHAIN_MAPPING_ROWS:
-        raise InputValidationError(
-            "STRUCTURE_ATOM_LIMIT_EXCEEDED",
-            "The mmCIF atom table exceeds the supported annotation-mapping limit.",
-        )
-    for label_raw, author_raw in zip(labels, authors):
-        label = _clean_chain_token(label_raw)
-        author = _clean_chain_token(author_raw)
-        if label and author:
-            atom_mapped.setdefault(label, set()).add(author)
+    if atom_mapped is None:
+        atom_mapped = {}
+        add_atom_chain_mappings(block, atom_mapped)
     # The polymer scheme is authoritative when it mentions a label. Atom-site
     # mappings are a fallback only, not a way to vote an ambiguous scheme away.
     mapped = dict(scheme_mapped)
@@ -229,10 +237,10 @@ def _deduplicate_segments(segments: Iterable[Mapping[str, Any]]) -> list[dict[st
     return [unique[key] for key in sorted(unique)]
 
 
-def extract_embedded_annotations(block: Any) -> dict[str, Any]:
+def extract_embedded_annotations(block: Any, atom_mapped=None) -> dict[str, Any]:
     """Extract compact SIFTS segment categories from one Gemmi CIF block."""
     by_chain: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    label_map = _label_to_author_chains(block)
+    label_map = _label_to_author_chains(block, atom_mapped)
     invalid: Counter[str] = Counter()
     examples: dict[str, str] = {}
 

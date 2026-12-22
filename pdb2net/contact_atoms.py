@@ -64,7 +64,7 @@ class OccupancyAudit:
         return [{"code": "NEGATIVE_OCCUPANCY_ATOMS_SKIPPED", "message": message}]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Position:
     site: SiteKey
     residue: str
@@ -137,19 +137,67 @@ def contact_positions(
                            atom_name, altloc, original, coordinates)
 
 
+class _IndexedPositions:
+    """One coordinate array per chain, with labels shared by identical site lists."""
+    __slots__ = ("labels", "coordinates")
+
+    def __init__(self, labels, coordinates):
+        self.labels = labels
+        self.coordinates = coordinates
+
+    def __len__(self):
+        return len(self.labels)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        site, residue, altloc, original = self.labels[index]
+        return Position(site, residue, site[2], altloc, original, tuple(self.coordinates[index].tolist()))
+
+
 class ContactView:
-    def __init__(self, chain: dict[str, Any], extraction_type: str = "all_atoms"):
-        self.positions = list(contact_positions(chain, extraction_type))
-        self.coordinates = np.array([p.coordinates for p in self.positions], dtype=float).reshape(-1, 3)
-        self.tree = cKDTree(self.coordinates) if self.positions else None
+    def __init__(self, chain, extraction_type="all_atoms", *, positions=None, templates=None):
+        if positions is None:
+            positions = list(contact_positions(chain, extraction_type))
+        self.coordinates = np.array([p.coordinates for p in positions], dtype=float).reshape(-1, 3)
+        self.tree = cKDTree(self.coordinates) if positions else None
         self.mins = self.tree.mins if self.tree is not None else ()
         self.maxes = self.tree.maxes if self.tree is not None else ()
-        self.coordinate_scale = max(abs(min(self.mins)), abs(max(self.maxes))) if self.positions else 0.
+        self.coordinate_scale = max(abs(min(self.mins)), abs(max(self.maxes))) if positions else 0.
+        if templates is not None:
+            labels = tuple((p.site, p.residue, p.altloc, p.original_residue) for p in positions)
+            shared = templates.get(labels)
+            if shared is None:
+                shared = templates[labels] = (labels, self._groups(positions))
+            self.positions = _IndexedPositions(shared[0], self.coordinates)
+            self.groups = shared[1]
+        else:
+            self.positions = positions
+            self.groups = self._groups(positions)
+        self.has_alternatives = len(self.groups) != len(positions)
+
+    @staticmethod
+    def _groups(positions):
         groups: dict[SiteKey, list[int]] = {}
-        for index, position in enumerate(self.positions):
+        for index, position in enumerate(positions):
             groups.setdefault(position.site, []).append(index)
-        self.groups = groups
-        self.has_alternatives = len(groups) != len(self.positions)
+        return groups
+
+
+def contact_views(chains, *, prepare=False):
+    """Build both searches in one pass. Sharing is scoped to one structure."""
+    atoms, ca = {}, {}
+    templates = {} if len(chains) >= 64 or any("assembly_id" in c for c in chains) else None
+    for chain in chains:
+        key = chain["unique_chain_id"]
+        positions = list(contact_positions(chain))
+        atoms[key] = ContactView(chain, positions=positions, templates=templates)
+        if prepare or (chain.get("molecule_type") or "").strip() == "Protein":
+            ca[key] = ContactView(chain, positions=[p for p in positions if p.atom_name == "CA"], templates=templates)
+        if prepare:
+            # Sequence and residue counts have already been extracted.
+            chain.pop("residues", None)
+    return atoms, ca
 
 
 def _radius_bounds(left: ContactView, right: ContactView, radius: float):
@@ -231,7 +279,7 @@ def unique_contacts(left: ContactView, right: ContactView, radius: float, *, bud
         return
     maximum_left_positions = max(map(len, left.groups.values())) if budget is not None else 1
     for site_b in sorted(_candidate_sites(left, right, outer)):
-        minima: dict[SiteKey, tuple[float, int, int]] = {}
+        minima: dict[SiteKey, tuple[float, Position, Position]] = {}
         indices_b = right.groups[site_b]
         for index_b in indices_b:
             if budget is not None:
@@ -240,8 +288,9 @@ def unique_contacts(left: ContactView, right: ContactView, radius: float, *, bud
                 # uses only guaranteed interior contacts and never charges
                 # duplicate positions as CSV rows. Check before allocation.
                 budget.ensure_rows_available((size + maximum_left_positions - 1) // maximum_left_positions)
+            atom_b = right.positions[index_b]
             for index_a in left.tree.query_ball_point(right.coordinates[index_b], outer):
-                atom_a, atom_b = left.positions[index_a], right.positions[index_b]
+                atom_a = left.positions[index_a]
                 distance = _contact_distance(atom_a.coordinates, atom_b.coordinates, radius, guard)
                 if distance is None:
                     continue
@@ -249,13 +298,13 @@ def unique_contacts(left: ContactView, right: ContactView, radius: float, *, bud
                 if previous is None:
                     if budget is not None:
                         budget.ensure_rows_available(len(minima) + 1)
-                    minima[atom_a.site] = distance, index_a, index_b
+                    minima[atom_a.site] = distance, atom_a, atom_b
                 else:
                     old_distance, old_a, old_b = previous
                     if (distance, atom_a.order, atom_b.order) < (
-                        old_distance, left.positions[old_a].order, right.positions[old_b].order
+                        old_distance, old_a.order, old_b.order
                     ):
-                        minima[atom_a.site] = distance, index_a, index_b
+                        minima[atom_a.site] = distance, atom_a, atom_b
         for site_a in sorted(minima):
-            distance, index_a, index_b = minima[site_a]
-            yield left.positions[index_a], right.positions[index_b], distance
+            distance, atom_a, atom_b = minima[site_a]
+            yield atom_a, atom_b, distance

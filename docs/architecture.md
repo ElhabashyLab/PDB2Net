@@ -60,9 +60,28 @@ global atom-pair matrix or pair set. Raw contact measurement and detailed
 export share the same all-atom views for one structure at a time. Pair
 enumeration groups chains by model before generating candidates.
 
-Single-file runs retain a separate parser process. Local tests showed that
-parsing in the parent saved startup time but increased its peak memory on
-8ALY. The separate process releases parser allocations when it exits.
+Ordinary inputs use separate parser processes. Files of at least 64 MiB after
+decompression run in individual batches with one parser thread. This keeps
+native Gemmi objects in one address space and avoids interprocess copies.
+The full expanded source still counts toward input limits and its hash covers
+every byte.
+
+For large conventional mmCIF loops, `large_mmcif.py` reads chain-aligned
+fragments with Gemmi. The 4 MiB target extends to the next identifiable chain
+or model boundary. The parser retains the original model and chain order,
+collects sparse occupancy overrides and applies mapping limits across fragments.
+Atypical layouts and files with anisotropic atom data use the ordinary parser.
+This path still needs the decompressed bytes, native structure and metadata in
+memory. A single very large chain can exceed the fragment target.
+
+Symmetry copies share source atoms and apply their stored transformation when
+read. The contact searches use separate coordinates per copy. Identical ordered
+site labels, residue names, insertion codes and alternate labels can share
+group indices within a structure. Large chain groups use a conservative box
+test with linear workspace before the ordinary distance checks. The direct
+helpers `extract_coordinates` and `get_or_create_tree` read the current chain
+on each call. The pipeline builds its search trees once per structure and
+reuses them for detailed contact export.
 
 Raw residue records remain available for annotation and length computation.
 Gemmi entity role and polymer type select protein/DNA/RNA contact residues;
@@ -89,6 +108,7 @@ zero-contact chains with eligible atoms remain. Model selection is unchanged.
   archive sharding, and stable identities for non-PDB uploads.
 - `pdb2net/file_parser.py`: compressed input detection, content-first identity,
   embedded annotation extraction, and single-pass Gemmi structure parsing.
+- `pdb2net/large_mmcif.py` handles chain-aligned parsing of large atom tables.
 - `pdb2net/network_annotations.py`: validated embedded SIFTS segment extraction
   and compact UniProt/Pfam/CATH/SCOP2 tooltip attributes.
 - `pdb2net/reference_data.py`: cached loaders for PDB FASTA, SIFTS, and UniProt reference files.

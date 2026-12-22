@@ -51,6 +51,17 @@ this test needs neither an external dataset nor a BLAST database or Cytoscape.
 It runs in the existing Python 3.11/3.12 CI jobs. The excerpt has two coordinate
 residues, so it complements rather than replaces the full-structure suite below.
 
+## Large structure regressions
+
+`tests/test_large_structures.py` forces the large-file path on small fixtures.
+It compares metadata, ordered contact rows and complete raw-job outputs with
+the ordinary path. It covers quoted chain identifiers, multiple models, Gzip
+integrity, alternative positions, chain-pair budgets and transport of copies.
+No large file download is required. Check larger inputs in disposable
+directories with headless output. Compare the same sources and settings,
+including every serialized candidate row and the profile ID. Report peak
+memory for the whole process tree separately from individual process RSS.
+
 ## Frozen real-file integration tests
 
 The annotation regressions also generate a 200,001-row polymer mapping table

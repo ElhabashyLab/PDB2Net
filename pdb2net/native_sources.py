@@ -99,29 +99,35 @@ def prepare_native_sources(payload: bytes, facts: dict) -> dict:
     return _native_sources_from_verified_bytes(payload, facts)
 
 
-def _without_atom_site_loop(payload: bytes) -> bytes:
-    """Omit a conventional wwPDB coordinate loop only on previously verified input."""
+def atom_site_bounds(payload: bytes) -> tuple[int, int, int] | None:
+    """Locate a conventional wwPDB atom loop without splitting a CIF text field."""
     header = re.search(
         rb"\nloop_[ \t]*\r?\n(?:_atom_site\.\w+[ \t]*\r?\n)+(?=(?:ATOM|HETATM)[ \t])",
         payload, re.IGNORECASE,
     )
     if not header:
-        return payload
+        return None
     # A loop printed inside a semicolon-delimited text field is not a table.
     if sum(payload.count(marker, 0, header.start()) for marker in (b"\n;", b"\r;")) % 2:
-        return payload
+        return None
     end = payload.find(b"\n#", header.end())
     # A comment can occur inside a loop. Require an unambiguous next item or EOF.
     boundary = re.compile(rb"\n#[ \t]*(?:\Z|\r?\n(?:\Z|_|loop_[ \t]*\r?\n))", re.IGNORECASE)
     if end == -1 or not boundary.match(payload, end):
-        return payload
+        return None
     # Never skip a possible tag, CIF control word, text delimiter or UTF-8 error.
     chunk_size = 1024 * 1024
     for start in range(header.end(), end, chunk_size):
         chunk = payload[start:min(start + chunk_size, end)]
         if not chunk.isascii() or b"_" in chunk or b";" in chunk:
-            return payload
-    return payload[:header.start()] + payload[end:]
+            return None
+    return header.start(), header.end(), end
+
+
+def _without_atom_site_loop(payload: bytes) -> bytes:
+    """Omit coordinates for native metadata from a previously verified source."""
+    bounds = atom_site_bounds(payload)
+    return payload[:bounds[0]] + payload[bounds[2]:] if bounds else payload
 
 
 def _native_sources_from_verified_bytes(payload: bytes, facts: dict) -> dict:

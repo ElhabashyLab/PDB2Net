@@ -147,6 +147,54 @@ def test_preflight_and_search_agree_at_the_configured_x_limit(tmp_path, monkeypa
     assert [sequence for _key, sequence, _label in queries] == (["A" * known + "X" * (5 - known)] if eligible else [])
 
 
+def test_batch_groups_by_full_query_even_when_storage_keys_are_ambiguous(monkeypatch):
+    first, second = "A" * 40, "A" * 39 + "V"
+    accessions = {first: "P12345", second: "Q99999"}
+    chains = [
+        {"chain_id": name, "molecule_type": "Protein", "structure_sequence": seq}
+        for name, seq in zip("ABC", (first, second, first))
+    ]
+    monkeypatch.setitem(matcher.config, "diamond", {"enabled": False})
+    monkeypatch.setattr(matcher, "_seq_cache_key", lambda _seq: "ambiguous")
+    monkeypatch.setattr(matcher, "_cache_get", lambda *_: pytest.fail("Ambiguous cache read"))
+    monkeypatch.setattr(matcher, "_cache_put", lambda *_: pytest.fail("Ambiguous cache write"))
+
+    def search(queries, **_kwargs):
+        assert [seq for _, seq, _ in queries] == [first, second]
+        return {
+            key: matcher._hit_outcome(matcher.BlastHit(accessions[seq], True, 500., 1e-40, 1., 100.))
+            for key, seq, _label in queries
+        }
+
+    monkeypatch.setattr(matcher, "_run_blastp_swissprot_batch", search)
+    matcher.parallel_blast_search([{"pdb_id": "LOCAL", "file_path": "local.cif", "atom_data": chains}])
+    assert [chain["uniprot_id"] for chain in chains] == ["P12345", "Q99999", "P12345"]
+
+
+def test_persistent_hit_checked_against_queries_in_earlier_batches(monkeypatch):
+    first, second = "A" * 40, "A" * 39 + "V"
+    cache = {"ambiguous": matcher._no_hit_outcome()}
+    seen, searches = {}, []
+    monkeypatch.setitem(matcher.config, "diamond", {"enabled": False})
+    monkeypatch.setattr(matcher, "_CACHE_ENABLED", True)
+    monkeypatch.setattr(matcher, "_seq_cache_key", lambda _seq: "ambiguous")
+    monkeypatch.setattr(matcher, "_cache_get", cache.get)
+    monkeypatch.setattr(matcher, "_cache_put", cache.__setitem__)
+
+    def search(queries, **_kwargs):
+        searches.extend(seq for _, seq, _ in queries)
+        return {key: matcher._no_hit_outcome() for key, _, _ in queries}
+
+    monkeypatch.setattr(matcher, "_run_blastp_swissprot_batch", search)
+    for seq in (first, first, second, first):
+        chain = {"chain_id": "A", "molecule_type": "Protein", "structure_sequence": seq}
+        data = [{"pdb_id": "LOCAL", "file_path": "local.cif", "atom_data": [chain]}]
+        matcher.parallel_blast_search(data, run_queries=seen)
+    # Once the key is ambiguous, even its first query must bypass the stored entry.
+    assert searches == [second, first]
+    assert list(cache) == ["ambiguous"]
+
+
 def test_search_policy_invalidates_negative_cache_without_invalidating_geometry(tmp_path, monkeypatch):
     original_config = copy.deepcopy(config_loader.get_config())
     cfg = copy.deepcopy(original_config)

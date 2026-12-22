@@ -86,9 +86,16 @@ alignment row, invalid number or inconsistent query span fails the search.
 Only a valid result can produce a cached miss. The DIAMOND selection signature
 changes only when this optional fallback is enabled.
 
-Within a batch, BLASTP searches each distinct uncached sequence once. Each
-native lineage context gets a separate decision. SQLite stores this decision
-and its reason under the sequence, normalized native TaxID (or missing),
+Within a batch, Core groups chains by their full normalized query string and
+resolved native TaxID (or missing). BLASTP searches each distinct uncached
+sequence once. Each native lineage context gets a separate decision. If two
+different groups have the same persistent key, the affected batch skips
+SQLite reads and writes and uses separate local query IDs. When SQLite is
+enabled, the run retains the first normalized query and TaxID per key in
+memory until raw and prepared batches have finished. The comparison covers
+earlier batches of that run. A key found to be ambiguous stays blocked until
+the run ends. No query text is added to SQLite. Across runs, SQLite stores
+the decision and its reason under the sequence digest and length, native TaxID,
 reference and search-policy signatures, and taxonomy digest. Version 5 excludes
 old positive and negative entries. Geometry is unchanged. The run summary
 under `annotations.swissprot` includes the policy, effective search settings,

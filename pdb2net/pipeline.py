@@ -9,7 +9,7 @@ import shutil
 import sys
 import time
 from collections import Counter
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -28,8 +28,6 @@ from .distances import (
     INTERACTION_FILTER_RULES,
     calculate_distances_with_ckdtree,
     measure_structure,
-    coords_cache,
-    tree_cache,
 )
 from .file_parser import (
     FileSignature,
@@ -44,6 +42,7 @@ from .file_parser import (
 from .graph_limits import combined_graph_skip, normalize_combined_graph_limits
 from .input_contract import INPUT_EXCLUSION_REASONS, InputValidationError, is_excludable_input_error
 from .logging_utils import get_logger
+from .large_mmcif import LARGE_CIF_BYTES
 from .network_annotations import (
     apply_embedded_annotations,
     embedded_annotation_counts,
@@ -212,6 +211,7 @@ def process_single_file(
             "structure_identity": identity.as_dict(),
             "structure": parsed["structure"],
             "atom_occupancies": parsed.get("atom_occupancies", {}),
+            "compact_atoms": parsed.get("source_expanded_bytes", 0) >= LARGE_CIF_BYTES,
         }
     )
     from .contact_atoms import OccupancyAudit, contact_positions
@@ -569,15 +569,19 @@ def create_processing_batches(
 ) -> Iterator[List[str]]:
     """Yield stable batches bounded by expanded input size."""
     max_batch = _resource_limits()["max_processing_batch_bytes"]
-    if max_batch is None:
-        if file_paths:
-            yield list(file_paths)
-        return
-
     current: List[str] = []
     current_bytes = 0
     for file_path, size in zip(file_paths, inventory.effective_expanded_file_sizes):
-        if current and current_bytes + size > max_batch:
+        # A compact native atom table should never coexist with another large
+        # input or be copied through the process-pool serialization queue.
+        if size >= LARGE_CIF_BYTES:
+            if current:
+                yield current
+                current = []
+                current_bytes = 0
+            yield [file_path]
+            continue
+        if current and max_batch is not None and current_bytes + size > max_batch:
             yield current
             current = []
             current_bytes = 0
@@ -626,6 +630,7 @@ def _parse_input_files(
     file_paths: List[str],
     *,
     expected_identities: Mapping[str, StructureIdentity] | None = None,
+    share_memory: bool = False,
     expected_signatures: Mapping[str, FileSignature] | None = None,
     expected_sha256: Mapping[str, str] | None = None,
     maximum_expanded_bytes: int | None = None,
@@ -636,11 +641,12 @@ def _parse_input_files(
     parsing_workers = min(configured_workers, max(1, len(file_paths)))
     logger.info("[Workers] Parsing processes: %s", parsing_workers)
     indexed_results: Dict[int, Optional[Dict[str, Any]]] = {}
-    with ProcessPoolExecutor(
+    pool = ThreadPoolExecutor(max_workers=1) if share_memory else ProcessPoolExecutor(
         max_workers=parsing_workers,
         initializer=_activate_parsing_worker,
         initargs=(config,),
-    ) as executor:
+    )
+    with pool as executor:
         pending: Dict[Any, int] = {}
         next_index = 0
 
@@ -725,12 +731,12 @@ def _validate_web_reference_manifest(web_output_dir: str | None) -> None:
         )
 
 
-def _run_blast_annotation(combined_data: List[Dict[str, Any]]) -> None:
+def _run_blast_annotation(combined_data: List[Dict[str, Any]], *, run_queries=None) -> None:
     """Run BLAST fallback for unresolved chain annotations."""
     _validate_blast_ready_if_needed(combined_data)
     blast_workers = resolve_workers(config.get("workers", {}).get("blast_threads"), kind="blast")
     logger.info("[Workers] BLAST threads: %s", blast_workers)
-    parallel_blast_search(combined_data, max_workers=blast_workers)
+    parallel_blast_search(combined_data, max_workers=blast_workers, run_queries=run_queries)
 
 
 def _blast_fallback_needed(combined_data: List[Dict[str, Any]]) -> bool:
@@ -1492,6 +1498,7 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
         parsing_workers_used = 0
         web_count = _check_web_output_count(prepared_data) if web_output_dir else 0
         seen_chain_ids: dict[str, str] = {}
+        run_queries: dict[str, tuple[str, int | None] | None] = {}
         signatures_by_path = {
             path: signature
             for path, signature in zip(file_paths, inventory.file_signatures or ())
@@ -1500,6 +1507,7 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
             path: digest
             for path, digest in zip(file_paths, inventory.file_sha256 or ())
         }
+        expanded_sizes = dict(zip(file_paths, inventory.effective_expanded_file_sizes))
         maximum_expanded_bytes = _resource_limits()["max_single_input_expanded_bytes"]
         for processing_batches, batch_paths in enumerate(
             create_processing_batches(file_paths, inventory),
@@ -1530,6 +1538,7 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
             batch_data = _parse_input_files(
                 batch_paths,
                 expected_identities=preflight_identities,
+                share_memory=expanded_sizes[batch_paths[0]] >= LARGE_CIF_BYTES,
                 expected_signatures=signatures_by_path,
                 expected_sha256=digests_by_path,
                 maximum_expanded_bytes=maximum_expanded_bytes,
@@ -1596,7 +1605,7 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
             timings.sifts += time.time() - start_time
 
             start_time = time.time()
-            _run_blast_annotation(batch_data)
+            _run_blast_annotation(batch_data, run_queries=run_queries)
             timings.blast += time.time() - start_time
 
             if detailed_interaction_budget is not None:
@@ -1619,8 +1628,10 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
             from .structure_analysis import _analyze_prepared_batch
             _register_unique_chain_ids(prepared_data, seen_chain_ids)
             results.extend(_analyze_prepared_batch(prepared_payloads, prepared_data, output_paths,
-                                                   prepared_contact_sources, detailed_interaction_budget, timings))
+                                                   prepared_contact_sources, detailed_interaction_budget, timings,
+                                                   run_queries=run_queries))
             combined_data.extend(prepared_data)
+        del run_queries
 
         if not combined_data:
             if parsed_any:
@@ -1728,6 +1739,4 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
             logger.warning("Could not write interruption report: %s", report_error)
         raise
     finally:
-        tree_cache.clear()
-        coords_cache.clear()
         gc.collect()

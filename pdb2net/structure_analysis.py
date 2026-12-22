@@ -8,7 +8,7 @@ import time
 from . import __version__, pipeline
 from .config_loader import activate_config, config as active_config
 from .coordinates import select_coordinates
-from .contact_atoms import ContactView, count_contacts, unique_contacts
+from .contact_atoms import contact_views, count_contacts, unique_contacts
 from .detailed_results_exporter import DetailedInteractionBudget, export_detailed_interactions
 from .distances import chain_pairs, select_interaction
 from .file_parser import input_file_signature, read_validated_structure_bytes
@@ -94,12 +94,12 @@ def analyze_mixed(input_directory, structures, config, contact_sources=None,
     )
 
 
-def _analyze_prepared_batch(payloads, materialized, output_paths, contact_sources, budget, timings):
+def _analyze_prepared_batch(payloads, materialized, output_paths, contact_sources, budget, timings, *, run_queries=None):
     before = time.monotonic()
     pipeline.process_molecule_info(materialized)
     timings.sifts += time.monotonic() - before
     before = time.monotonic()
-    pipeline._run_blast_annotation(materialized)
+    pipeline._run_blast_annotation(materialized, run_queries=run_queries)
     timings.blast += time.monotonic() - before
     interactions = []
     for payload, structure in zip(payloads, materialized):
@@ -159,21 +159,21 @@ def prepare_structure(source, profile=None, contact_sink=None, *, native_source_
                      structure_molecule_type=classify_molecule_type(raw), aa_len=aa, nt_len=nt,
                      embedded_annotations=raw.get("embedded_annotations", {}))
         chains.append(chain)
-    views = {(c["unique_chain_id"], kind): ContactView(c, kind)
-             for c in structure["atom_data"] for kind in ("all_atoms", "ca")}
+    atoms, ca = contact_views(structure["atom_data"], prepare=True)
     pairs = []
-    for left, right in chain_pairs(structure["atom_data"]):
+    for left, right in chain_pairs(structure["atom_data"], atoms, profile["all_atoms_radius"],
+                                   structure.get("_original_pair_budget")):
         a, b = left["unique_chain_id"], right["unique_chain_id"]
-        all_count = count_contacts(views[a, "all_atoms"], views[b, "all_atoms"], profile["all_atoms_radius"])
+        all_count = count_contacts(atoms[a], atoms[b], profile["all_atoms_radius"])
         if not all_count:
             continue
-        ca_count = count_contacts(views[a, "ca"], views[b, "ca"], profile["ca_radius"])
+        ca_count = count_contacts(ca[a], ca[b], profile["ca_radius"])
         pairs.append({"chain_a": a, "chain_b": b, "all_atoms_count": all_count, "ca_neighbors": ca_count})
         if len(pairs) > MAX_PAIRS:
             raise InputValidationError("STRUCTURE_FACTS_LIMIT_EXCEEDED", "Too many contact candidates to prepare.")
         if contact_sink is not None:
             emitted = 0
-            for atom_a, atom_b, distance in unique_contacts(views[a, "all_atoms"], views[b, "all_atoms"], profile["all_atoms_radius"]):
+            for atom_a, atom_b, distance in unique_contacts(atoms[a], atoms[b], profile["all_atoms_radius"]):
                 contact_sink([a, b, atom_a.site[0], atom_a.site[1], atom_a.residue, atom_a.atom_name,
                               atom_b.site[0], atom_b.site[1], atom_b.residue, atom_b.atom_name, distance])
                 emitted += 1
@@ -295,6 +295,3 @@ def analyze_prepared(structures, config, output_paths=None, contact_sources=None
                 if not isinstance(exc, KeyboardInterrupt):
                     raise
         raise
-    finally:
-        pipeline.tree_cache.clear()
-        pipeline.coords_cache.clear()

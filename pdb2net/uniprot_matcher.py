@@ -1569,7 +1569,10 @@ def classify_molecule_type(chain_data: Dict[str, Any], label: str = "", debug: b
     return "Unknown"
 
 
-def parallel_blast_search(parsed_data: List[Dict[str, Any]], max_workers: int = 16) -> None:
+def parallel_blast_search(
+    parsed_data: List[Dict[str, Any]], max_workers: int = 16, *,
+    run_queries: dict[str, tuple[str, int | None] | None] | None = None,
+) -> None:
     """Run BLASTP in parallel for all eligible chains and update them in-place."""
     debug = _DEBUG_BLAST
 
@@ -1580,7 +1583,7 @@ def parallel_blast_search(parsed_data: List[Dict[str, Any]], max_workers: int = 
     # Final decisions depend on both sequence and native lineage.
     taxonomy = configured_taxonomy()
     source_taxids: dict[str, int] = {}
-    seq_groups: Dict[str, Dict[str, Any]] = {}
+    seq_groups: dict[tuple[str, int | None], list[tuple[dict, str]]] = {}
 
     def _apply_result(chain: Dict[str, Any], label: str, outcome: _SearchOutcome) -> None:
         chain["swissprot_decision"] = outcome.reason or outcome.status
@@ -1699,38 +1702,44 @@ def parallel_blast_search(parsed_data: List[Dict[str, Any]], max_workers: int = 
 
             _diag_inc("pre_candidates_for_blast")
 
-            seq_key = _seq_cache_key(sequence)
             lineage = taxonomy.lineage(chain.get("native_taxid")) if taxonomy else ()
-            if lineage:
-                seq_key += f":taxid={lineage[0]}"
-                source_taxids[seq_key] = lineage[0]
-            entry = seq_groups.get(seq_key)
-            if entry is None:
-                seq_groups[seq_key] = {"qlen": len(sequence), "seq": sequence, "targets": [(chain, label)]}
-            else:
-                entry["targets"].append((chain, label))
+            context = (sequence, lineage[0] if lineage else None)
+            seq_groups.setdefault(context, []).append((chain, label))
 
-    # Diagnostics: how much we saved by in-run dedupe
     if seq_groups:
-        unique_sequences = len({entry["seq"] for entry in seq_groups.values()})
-        candidate_chains = sum(len(e["targets"]) for e in seq_groups.values())
+        unique_sequences = len({sequence for sequence, _taxid in seq_groups})
+        candidate_chains = sum(map(len, seq_groups.values()))
         saved_calls = candidate_chains - unique_sequences
         _diag_inc("pre_dedup_unique_sequences", unique_sequences)
         if saved_calls > 0:
             _diag_inc("pre_dedup_saved_blast_calls", saved_calls)
 
-    # Split into cached vs. needs BLAST (persistent cache across runs/batches)
-    to_blast: List[Tuple[int, str, str, List[Tuple[Dict[str, Any], str]]]] = []  # (qlen, seq_key, seq, targets)
-
-    for seq_key, entry in seq_groups.items():
-        cached = _cache_get(seq_key)
+    # Exact queries determine the groups. If distinct groups share a storage
+    # key, bypass SQLite for this batch and keep their search results separate.
+    # Retain only query text and lineage across batches that can share SQLite.
+    seen = run_queries if _CACHE_ENABLED and run_queries is not None else {}
+    cache_keys = []
+    unambiguous = True
+    for context in seq_groups:
+        seq, taxid = context
+        key = _seq_cache_key(seq) + (f":taxid={taxid}" if taxid is not None else "")
+        if seen.setdefault(key, context) != context:
+            seen[key] = None  # Keep the key ambiguous for the rest of this run.
+            unambiguous = False
+        cache_keys.append(key)
+    to_blast = []
+    for index, ((sequence, taxid), targets) in enumerate(seq_groups.items()):
+        seq_key = cache_keys[index] if unambiguous else f"query-{index}"
+        cached = _cache_get(seq_key) if unambiguous else None
         if cached is not None:
             _diag_inc("blast_cache_hit")
-            for chain, label in entry["targets"]:
+            for chain, label in targets:
                 _apply_result(chain, label, cached)
         else:
             _diag_inc("blast_cache_miss")
-            to_blast.append((int(entry["qlen"]), seq_key, str(entry["seq"]), entry["targets"]))
+            if taxid is not None:
+                source_taxids[seq_key] = taxid
+            to_blast.append((len(sequence), seq_key, sequence, targets))
 
     # Keep the old behavior of sorting by query length for larger workloads
     if len(to_blast) > 40:
@@ -1779,7 +1788,7 @@ def parallel_blast_search(parsed_data: List[Dict[str, Any]], max_workers: int = 
             search_errors.append(f"{seq_key[:12]}: {outcome.error}")
             if debug:
                 print(f"[BLASTRES][{targets[0][1] if targets else seq_key}] SEARCH_ERROR: {outcome.error}")
-        else:
+        elif unambiguous:
             _cache_put(seq_key, outcome)
 
         for chain, label in targets:

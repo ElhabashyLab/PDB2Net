@@ -377,8 +377,6 @@ def test_all_model_chain_interactions_are_kept_and_exported_separately(
             "nucleic_acid_min_all_atom_contacts": 1,
         },
     )
-    distances.coords_cache.clear()
-    distances.tree_cache.clear()
     chains = [
         _protein_chain("TST:model1:A", "A", 1, 0.0),
         _protein_chain("TST:model1:B", "B", 1, 1.0),

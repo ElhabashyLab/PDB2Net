@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 import itertools
 import math
 import re
@@ -212,13 +213,31 @@ def selected_ids(info, policy, ids):
     return [policy]
 
 
+@dataclass(slots=True)
+class _TransformedAtoms:
+    """Share source records across copies, with a picklable rigid operation."""
+    source: object
+    rotation: list
+    translation: list
+
+    def __len__(self):
+        return len(self.source)
+
+    def __iter__(self):
+        transform = gemmi.Transform(gemmi.Mat33(self.rotation), gemmi.Vec3(*self.translation))
+        for atom in self.source:
+            yield dict(atom, coordinates=list(transform.apply(gemmi.Position(*atom["coordinates"]))))
+
+    def __getitem__(self, index):
+        return list(self)[index]
+
+
 def _copy_chain(chain, residues, key, label, name, transform):
     original = ChainIdentity.from_mapping(chain["chain_identity"])
     identity = ChainIdentity(original.structure_key, f"{original.structure_display_id}:assembly{key}", label, original.model_index)
     if not transform.is_identity():
-        residues = [dict(res, atoms=[
-            dict(atom, coordinates=list(transform.apply(gemmi.Position(*atom["coordinates"])))) for atom in res["atoms"]
-        ]) for res in residues]
+        rotation, translation = transform.mat.tolist(), transform.vec.tolist()
+        residues = [dict(res, atoms=_TransformedAtoms(res["atoms"], rotation, translation)) for res in residues]
     return dict(chain, chain_id=label, chain_identity=identity.as_dict(), assembly_id=key, operator=name,
                 source_chain_id=chain["chain_id"], residues=residues,
                 unique_chain_id=identity.node_id(include_model=chain["unique_chain_id"] == original.node_id(include_model=True)))
@@ -238,6 +257,7 @@ def build_assemblies(structure, parsed, policy, *, prepare=False):
         models[chain["model_index"]].append(chain)
     extra = []
     atoms = candidates = copies = 0
+    reuse_original = False
     for key, origin, generators in definitions:
         if selected is not None and key not in selected:
             continue
@@ -246,6 +266,18 @@ def build_assemblies(structure, parsed, policy, *, prepare=False):
             signature = tuple(x for row in transform.mat.tolist() for x in row) + tuple(transform.vec)
             for label in labels:
                 by_label[label].setdefault(signature, (name, transform))
+        # A complete identity operation adds no positions or candidate pairs.
+        # The existing original group is measured just once, with spatial pruning.
+        if (len(models) == 1 and all(op.is_identity() for _, _, op in generators)
+                and all((res.get("subchain") if use_labels else chain["chain_id"]) in by_label
+                        for chain in chains for res in chain["residues"])):
+            reuse_original = True
+            copies += len(chains)
+            if copies > MAX_COPIES:
+                _limit()
+            info["assemblies"].append({"id": key, "origin": origin, "independent": False,
+                                       "chains": [c["chain_id"] for c in chains]})
+            continue
         plans = []
         positions = 0
         independent = False
@@ -293,6 +325,8 @@ def build_assemblies(structure, parsed, policy, *, prepare=False):
             extra.extend(_copy_chain(*plan) for plan in plans)
         info["assemblies"].append({"id": key, "origin": origin, "independent": independent,
                                    "chains": list(dict.fromkeys(p[3] for p in plans))})
+    if reuse_original:
+        structure["_original_pair_budget"] = MAX_CANDIDATES - candidates
     chains.extend(extra)
 
 

@@ -33,6 +33,12 @@ the earlier policies are incompatible and must not be relabelled as current.
 Adapters need a new matching store generation built from source structures before
 using the new Core with prepared inputs. Existing readers may finish with their
 old Core and store; preserve that pair until the replacement is validated.
+Memory optimizations preserve these serialized facts and their geometry
+profile. During preparation, sequence and length extraction precedes the
+release of per-chain residue records. Contact views retain the geometry and
+the atom labels required for the ordered contact stream. Distinct copies
+still contribute their own contacts.
+
 Facts schema 2 includes `coordinates` with original model numbers, the NMR
 flag, representative position, default assembly ID and assembly membership.
 Original chains and pairs are stored once. Whole-chain subsets reference them.

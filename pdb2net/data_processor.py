@@ -19,6 +19,8 @@ Notes
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import gemmi
 from typing import Any, Dict, List
 
@@ -36,6 +38,39 @@ PARSER_SEMANTICS = (
 # Set of allowed residue names for proteins and nucleic acids.
 # This is used to decide whether a chain is considered "valid".
 ALLOWED_RESIDUES = AMINO_ACIDS | RNA_RESIDUES | DNA_RESIDUES
+
+
+@dataclass(slots=True)
+class _HeavyAtoms:
+    """Keep Gemmi's native atoms in large inputs and materialize only the current record."""
+    residue: gemmi.Residue
+    model: int
+    chain: str
+    overrides: dict
+    count: int
+
+    def __len__(self):
+        return self.count
+
+    def __iter__(self):
+        for atom in self.residue:
+            if atom.element.name not in ("H", "D"):
+                yield _atom_record(atom, self.model, self.chain, self.residue, self.overrides)
+
+    def __getitem__(self, index):
+        return list(self)[index]
+
+
+def _atom_record(atom, model, chain, residue, overrides):
+    occupancy = getattr(atom, "occ", None)
+    if overrides:
+        occupancy = overrides.get(atom_key(model, chain, residue, atom), occupancy)
+    return {
+        "atom_name": atom.name,
+        "coordinates": list(atom.pos),
+        "altloc": getattr(atom, "altloc", "").replace("\x00", "").strip(),
+        "occupancy": occupancy,
+    }
 
 
 def process_structure(structure_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -85,6 +120,7 @@ def process_structure(structure_data: Dict[str, Any]) -> Dict[str, Any]:
     pdb_id = structure_data["pdb_id"]
     structure: gemmi.Structure = structure_data["structure"]
     occupancies = structure_data.get("atom_occupancies", {})
+    compact = structure_data.get("compact_atoms", False)
     identity_raw = structure_data.get("structure_identity")
     if isinstance(identity_raw, dict):
         identity = StructureIdentity.from_mapping(identity_raw)
@@ -107,6 +143,7 @@ def process_structure(structure_data: Dict[str, Any]) -> Dict[str, Any]:
         models = models[position - 1:position]
 
     for model_index, model in models:
+        serial = getattr(model, "num", model_index)
         for chain in model:
             chain_id = chain.name.strip()
             if not chain_id:
@@ -130,21 +167,12 @@ def process_structure(structure_data: Dict[str, Any]) -> Dict[str, Any]:
                 original_res_name = res.name.upper()
                 res_name = normalize_residue_name(original_res_name)
 
-                atoms = []
-                for atom in res:
-                    # Exclude hydrogens (H) and deuterium (D) to keep heavy atoms only.
-                    if atom.element.name not in ["H", "D"]:
-                        atoms.append(
-                            {
-                                "atom_name": atom.name,
-                                "coordinates": list(atom.pos),
-                                "altloc": getattr(atom, "altloc", "").replace("\x00", "").strip(),
-                                "occupancy": (
-                                    occupancies.get(atom_key(model.num, chain.name, res, atom), getattr(atom, "occ", None))
-                                    if occupancies else getattr(atom, "occ", None)
-                                ),
-                            }
-                        )
+                if compact:
+                    count = sum(atom.element.name not in ("H", "D") for atom in res)
+                    atoms = _HeavyAtoms(res, serial, chain.name, occupancies, count)
+                else:
+                    atoms = [_atom_record(atom, serial, chain.name, res, occupancies)
+                             for atom in res if atom.element.name not in ("H", "D")]
 
                 if atoms:
                     residue_record = {

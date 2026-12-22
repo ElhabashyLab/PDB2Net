@@ -18,7 +18,8 @@ from .atom_metadata import occupancy_overrides
 from .config_loader import config
 from .coordinates import read_coordinates
 from .input_contract import InputValidationError
-from .native_sources import mmcif_native_taxids, pdb_native_taxids
+from .native_sources import atom_site_bounds, mmcif_native_taxids, pdb_native_taxids
+from .large_mmcif import LARGE_CIF_BYTES, read_atom_blocks
 from .network_annotations import extract_embedded_annotations
 from .reference_data import load_valid_pdb_ids as _load_valid_pdb_ids
 from .structure_identity import (
@@ -522,6 +523,20 @@ def _local_identity(file_path: str, content_value: str | None = None) -> Structu
     return StructureIdentity(source, stem.upper())
 
 
+def _coordinate_bounds(payload):
+    if len(payload) < LARGE_CIF_BYTES:
+        return None
+    bounds = atom_site_bounds(payload)
+    if bounds:
+        header = payload[bounds[0]:bounds[1]].lower().split()
+        anisotropic = re.compile(rb"_atom_site_anisotrop\.", re.IGNORECASE)
+        if (b"_atom_site.auth_asym_id" in header and b"_atom_site.pdbx_pdb_model_num" in header
+                and not anisotropic.search(payload, 0, bounds[0])
+                and not anisotropic.search(payload, bounds[2])):
+            return bounds
+    return None
+
+
 def resolve_structure_identity(
     file_path: str,
     *,
@@ -542,6 +557,9 @@ def resolve_structure_identity(
             expected_sha256=expected_sha256,
             maximum_expanded_bytes=maximum_expanded_bytes,
         )
+        if extension in {".cif", ".mmcif"} and (bounds := _coordinate_bounds(payload)):
+            source_digest = hashlib.sha256(payload).hexdigest()
+            payload = payload[:bounds[0]] + payload[bounds[2]:]
         try:
             text = payload.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
@@ -682,15 +700,19 @@ def parse_structure_input(
         expected_sha256=expected_sha256,
         maximum_expanded_bytes=maximum_expanded_bytes,
     )
+    input_format = structure_format(file_path)
+    bounds = _coordinate_bounds(payload) if input_format == "mmcif" else None
+    metadata = payload[:bounds[0]] + payload[bounds[2]:] if bounds else payload
     try:
-        text = payload.decode("utf-8-sig")
+        text = metadata.decode("utf-8-sig")
+        del metadata
     except UnicodeDecodeError as exc:
         raise InputValidationError(
             "INVALID_STRUCTURE_TEXT_ENCODING",
             f"Structure input is not valid UTF-8 text: {Path(file_path).name}",
         ) from exc
 
-    input_format = structure_format(file_path)
+    atom_mapping = overrides = None
     embedded: Dict[str, Any] = {"is_enriched": False, "by_chain": {}, "counts": {}, "warnings": []}
     block = None
     try:
@@ -702,7 +724,14 @@ def parse_structure_input(
                     f"mmCIF input must contain exactly one data block: {Path(file_path).name}",
                 )
             block = document[0]
-            structure = gemmi.make_structure_from_block(block)
+            if bounds:
+                # The parsed block now owns all non-coordinate fields.
+                text = ""
+                if block.find_mmcif_category("_atom_site."):
+                    raise ValueError("Duplicate atom table")
+                structure, atom_mapping, overrides = read_atom_blocks(payload, bounds, block, file_path)
+            else:
+                structure = gemmi.make_structure_from_block(block)
         else:
             structure = gemmi.read_pdb_string(text)
     except InputValidationError:
@@ -714,13 +743,13 @@ def parse_structure_input(
     # Only Gemmi syntax/content failures above are file-local. Errors in our
     # annotation/extraction code or memory allocation must abort the run.
     if block is not None:
-        embedded = extract_embedded_annotations(block)
+        embedded = extract_embedded_annotations(block, atom_mapping) if bounds else extract_embedded_annotations(block)
     # Match read_structure(): one author chain per model, retaining all parts.
     structure.merge_chain_parts()
     digest = hashlib.sha256(payload).hexdigest()
     identity, warnings, claims = resolve_structure_identity(file_path, text=text, block=block, source_digest=digest)
     structure.setup_entities()
-    occupancies = occupancy_overrides(structure, text=text, block=block, file_path=file_path)
+    occupancies = occupancy_overrides(structure, text=text, block=block, file_path=file_path, overrides=overrides)
     after = input_file_signature(file_path)
     if after != before or (expected_signature is not None and after != expected_signature):
         _raise_changed(file_path)

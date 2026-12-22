@@ -196,14 +196,10 @@ def isolated_config(integration_config, tmp_path):
     cfg = copy.deepcopy(integration_config)
     cfg["blast_cache_path"] = str(tmp_path / "cache.sqlite3")
     config_loader.activate_config(cfg)
-    distances.coords_cache.clear()
-    distances.tree_cache.clear()
     try:
         yield
     finally:
         config_loader.activate_config(original)
-        distances.coords_cache.clear()
-        distances.tree_cache.clear()
 
 
 def command(case, arguments, *, env_extra=None):

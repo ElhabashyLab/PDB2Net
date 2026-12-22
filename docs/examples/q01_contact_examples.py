@@ -182,8 +182,6 @@ def main():
                 actual_atoms = [(c["chain_id"], r["residue_number"], a["atom_name"], a["coordinates"][0], r["is_polymer"])
                                 for c in parsed["atom_data"] for r in c["residues"] for a in r["atoms"]]
                 assert sorted(actual_atoms) == sorted((a.chain, a.number, a.name, a.x, a.role == "polymer") for a in rows)
-                distances.coords_cache.clear()
-                distances.tree_cache.clear()
                 edges = distances.calculate_distances_with_ckdtree([parsed])
                 expected = alternatives["unique_site_union"]
                 assert bool(edges) == expected["edge"]
@@ -203,8 +201,6 @@ def main():
         ]:
             occ = reader(text)[0][0][0][0].occ
             output["missing_occupancy"][label] = occ if math.isfinite(occ) else "nonfinite"
-    distances.coords_cache.clear()
-    distances.tree_cache.clear()
     print(json.dumps(output, indent=2, allow_nan=False))
 
 

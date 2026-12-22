@@ -83,20 +83,31 @@ def _cif_records(block: gemmi.cif.Block) -> Iterator[tuple[AtomKey, float | None
         yield key, occupancy
 
 
-def occupancy_overrides(structure: gemmi.Structure, *, text: str, block, file_path: str) -> dict[AtomKey, float | None]:
+def add_occupancy_records(overrides, records, file_path):
+    try:
+        for key, number in records:
+            if key in overrides:
+                raise ValueError("duplicate atom metadata")
+            overrides[key] = number
+    except (ValueError, RuntimeError, IndexError) as exc:
+        raise InputValidationError(
+            "AMBIGUOUS_ATOM_IDENTITY",
+            f"Cannot associate atom metadata unambiguously: {Path(file_path).name}",
+        ) from exc
+
+
+def occupancy_overrides(structure: gemmi.Structure, *, text: str, block, file_path: str, overrides=None) -> dict[AtomKey, float | None]:
     """Map only unknown/invalid or float32-extreme values by stable atom identity.
 
     Normal numeric occupancies stay on Gemmi atoms. Sparse overrides avoid a
     second complete Python atom table for ordinary deposited structures.
     NaN marks invalid source text; contact selection diagnoses it when relevant.
     """
-    overrides: dict[AtomKey, float | None] = {}
-    try:
+    if overrides is None:
+        overrides = {}
         records = _cif_records(block) if block is not None else _pdb_records(text)
-        for key, number in records:
-            if key in overrides:
-                raise ValueError("duplicate atom metadata")
-            overrides[key] = number
+        add_occupancy_records(overrides, records, file_path)
+    try:
         if overrides:
             seen: set[AtomKey] = set()
             for model in structure:

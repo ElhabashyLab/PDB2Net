@@ -78,14 +78,8 @@ def test_author_residue_identity_survives_parsing_and_csv(tmp_path, monkeypatch,
                 "insertion_code" not in res
                 for res in chain["residues"][:3]
             )
-    distances.coords_cache.clear()
-    distances.tree_cache.clear()
-    try:
-        contacts = distances.calculate_distances_with_ckdtree([structure])
-        export_detailed_interactions(structure, contacts, str(tmp_path / "csv"))
-    finally:
-        distances.coords_cache.clear()
-        distances.tree_cache.clear()
+    contacts = distances.calculate_distances_with_ckdtree([structure])
+    export_detailed_interactions(structure, contacts, str(tmp_path / "csv"))
 
     with (tmp_path / "csv/1ABC_detailed_interactions.csv").open(newline="") as handle:
         reader = csv.DictReader(handle)

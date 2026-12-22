@@ -76,16 +76,12 @@ def test_parser_retains_raw_residues_but_contacts_only_use_polymer(tmp_path, ext
     assert [atom["coordinates"] for res in residues for atom in res["atoms"]] == expected_coordinates
 
     # Q01 uses polymer atoms for contacts without changing the source residues.
-    distances.coords_cache.clear()
-    try:
-        points = distances.extract_coordinates(chain, "all_atoms")
-        assert points.tolist() == expected_coordinates[:4]
-        expected_contacts = sum(abs(row[4] - 1.0) <= 5.0 for row in RECORDS[:4])
-        assert distances.count_nearby_atoms(
-            distances.cKDTree(points), distances.cKDTree([[1.0, 0.0, 0.0]]), 5.0
-        ) == expected_contacts
-    finally:
-        distances.coords_cache.clear()
+    points = distances.extract_coordinates(chain, "all_atoms")
+    assert points.tolist() == expected_coordinates[:4]
+    expected_contacts = sum(abs(row[4] - 1.0) <= 5.0 for row in RECORDS[:4])
+    assert distances.count_nearby_atoms(
+        distances.cKDTree(points), distances.cKDTree([[1.0, 0.0, 0.0]]), 5.0
+    ) == expected_contacts
 
 
 @pytest.mark.parametrize(("polymer", "nonpolymer", "expected"), [

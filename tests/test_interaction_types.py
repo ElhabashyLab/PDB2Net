@@ -102,9 +102,22 @@ def _dna_chain(unique_id: str, offset: float = 0.0) -> dict:
     }
 
 
+@pytest.mark.parametrize("kind", ["all_atoms", "ca"])
+def test_coordinate_helpers_follow_mutations_of_same_chain(kind):
+    chain = _protein_chain("TST:A")
+    atom = chain["residues"][0]["atoms"][0]
+    tree = distances.get_or_create_tree(chain, kind)
+    assert tree.query_ball_point([0., 0., 0.], 1.) == [0]
+
+    atom["coordinates"][0] = 100.
+    assert distances.extract_coordinates(chain, kind)[0].tolist() == [100., 0., 0.]
+    assert distances.get_or_create_tree(chain, kind).query_ball_point([0., 0., 0.], 1.) == []
+    chain["residues"].clear()
+    assert distances.extract_coordinates(chain, kind).shape == (0, 3)
+    assert distances.get_or_create_tree(chain, kind) is None
+
+
 def test_protein_contact_filters_are_configurable(monkeypatch) -> None:
-    distances.coords_cache.clear()
-    distances.tree_cache.clear()
     monkeypatch.setitem(distances.config, "distance_thresholds", {"ca_radius": 1.1, "all_atoms_radius": 1.1})
     monkeypatch.setitem(
         distances.config,
@@ -133,8 +146,6 @@ def test_protein_contact_filters_are_configurable(monkeypatch) -> None:
             "nucleic_acid_min_all_atom_contacts": 1,
         },
     )
-    distances.coords_cache.clear()
-    distances.tree_cache.clear()
 
     edges = calculate_distances_with_ckdtree([
         {"file_path": "/tmp/tst.cif", "atom_data": [_protein_chain("TST:A"), _protein_chain("TST:B")]}
@@ -145,8 +156,6 @@ def test_protein_contact_filters_are_configurable(monkeypatch) -> None:
 
 
 def test_nucleic_acid_contact_filters_are_configurable(monkeypatch) -> None:
-    distances.coords_cache.clear()
-    distances.tree_cache.clear()
     monkeypatch.setitem(distances.config, "distance_thresholds", {"ca_radius": 1.1, "all_atoms_radius": 1.1})
     monkeypatch.setitem(
         distances.config,
@@ -166,9 +175,7 @@ def test_nucleic_acid_contact_filters_are_configurable(monkeypatch) -> None:
     assert edges == []
 
 
-def test_kdtree_cache_does_not_reuse_same_chain_ids_across_structures(monkeypatch) -> None:
-    distances.coords_cache.clear()
-    distances.tree_cache.clear()
+def test_same_chain_ids_keep_separate_coordinates_across_structures(monkeypatch) -> None:
     monkeypatch.setitem(distances.config, "distance_thresholds", {"ca_radius": 1.1, "all_atoms_radius": 1.1})
     monkeypatch.setitem(
         distances.config,

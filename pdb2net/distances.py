@@ -8,11 +8,6 @@ within configurable distance thresholds. It supports:
   proximity directly.
 - Fine-grained interaction labels (e.g., Protein-RNA, DNA-RNA, etc.).
 
-Caches
-------
-- `coords_cache`: memoizes extracted coordinate arrays per chain object/extraction
-- `tree_cache`: memoizes cKDTree instances per chain object/extraction
-
 Configuration
 -------------
 - Distance thresholds are read from `config["distance_thresholds"]`:
@@ -24,13 +19,14 @@ Configuration
 from __future__ import annotations
 
 import itertools
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.spatial import cKDTree
 
 from .config_loader import config
-from .contact_atoms import ContactView, contact_positions, count_contacts
+from .contact_atoms import contact_positions, contact_views, count_contacts
 from .input_contract import InputValidationError
 
 INTERACTION_PIPELINE_VERSION = "pdb2net-distance-classification-v3"
@@ -61,26 +57,14 @@ INTERACTION_FILTER_RULES = {
     "nucleic_acid_min_all_atom_contacts": {"type": "integer", "default": 1, "minimum": 1, "maximum": 100_000},
 }
 
-# Caches for KD-Trees and extracted coordinates. Include object identity so
-# repeated chain IDs from different structures in one process never share trees.
-CacheKey = Tuple[int, str, str]
-tree_cache: Dict[CacheKey, cKDTree] = {}
-coords_cache: Dict[CacheKey, np.ndarray] = {}
-
-
-def _cache_key(chain: Dict[str, Any], extraction_type: str) -> CacheKey:
-    return (id(chain), chain["unique_chain_id"], extraction_type)
-
-
 def extract_coordinates(chain: Dict[str, Any], extraction_type: str) -> np.ndarray:
-    """Extract and cache atom coordinates for a chain.
+    """Extract a fresh coordinate array from a possibly mutable chain.
 
     Parameters
     ----------
     chain : dict
         Chain dictionary with a 'residues' list where each residue contains an
         'atoms' list of dicts: {"atom_name": str, "coordinates": [x, y, z]}.
-        Must contain a unique identifier under 'unique_chain_id'.
     extraction_type : {"ca", "all_atoms"}
         - "ca":    only Cα atoms (atom_name == "CA")
         - "all_atoms": all heavy atoms (coordinates as provided upstream)
@@ -90,22 +74,13 @@ def extract_coordinates(chain: Dict[str, Any], extraction_type: str) -> np.ndarr
     numpy.ndarray, shape (N, 3)
         Extracted coordinates (may be empty with shape (0, 3)).
     """
-    key = _cache_key(chain, extraction_type)
-    if key in coords_cache:
-        return coords_cache[key]
-
-    if extraction_type in {"ca", "all_atoms"}:
-        coords = np.array([position.coordinates for position in contact_positions(chain, extraction_type)])
-    else:
-        coords = np.empty((0, 3))
-
-    # Normalize empty arrays to a consistent shape
-    coords_cache[key] = coords if coords.size else np.empty((0, 3))
-    return coords_cache[key]
+    if extraction_type not in {"ca", "all_atoms"}:
+        return np.empty((0, 3))
+    return np.array([p.coordinates for p in contact_positions(chain, extraction_type)]).reshape(-1, 3)
 
 
 def get_or_create_tree(chain: Dict[str, Any], extraction_type: str) -> Optional[cKDTree]:
-    """Create or retrieve a cached cKDTree for the given chain/extraction.
+    """Build a tree from the current atom positions of a chain.
 
     Parameters
     ----------
@@ -119,12 +94,8 @@ def get_or_create_tree(chain: Dict[str, Any], extraction_type: str) -> Optional[
     scipy.spatial.cKDTree | None
         KD-tree instance if there are any coordinates, otherwise None.
     """
-    key = _cache_key(chain, extraction_type)
-    if key not in tree_cache:
-        points = extract_coordinates(chain, extraction_type)
-        if points.size:
-            tree_cache[key] = cKDTree(points)
-    return tree_cache.get(key)
+    points = extract_coordinates(chain, extraction_type)
+    return cKDTree(points) if points.size else None
 
 
 def count_nearby_atoms(tree_a: Optional[cKDTree], tree_b: Optional[cKDTree], radius: float) -> int:
@@ -243,7 +214,32 @@ RADIUS_CA: float = float(config["distance_thresholds"]["ca_radius"])
 RADIUS_ALL_ATOMS: float = float(config["distance_thresholds"]["all_atoms_radius"])
 
 
-def chain_pairs(chains):
+def _nearby_chains(model, views, radius, budget):
+    """Preserve input order and use O(chains) workspace, even for large assemblies."""
+    check_budget = budget is not None and len(model) * (len(model) - 1) // 2 > budget
+    if views is None or (len(model) < 64 and not check_budget):
+        yield from itertools.combinations(model, 2)
+        return
+    selected = [views[c["unique_chain_id"]] for c in model]
+    # The largest scale gives a conservative guard for every pair in the group.
+    outer = radius + 8 * math.ulp(max(radius, max(v.coordinate_scale for v in selected)))
+    mins = np.array([v.mins if v.tree is not None else (math.inf,) * 3 for v in selected])
+    maxes = np.array([v.maxes if v.tree is not None else (-math.inf,) * 3 for v in selected])
+    def candidates(i):
+        return ((mins[i] - maxes[i + 1:] <= outer) & (mins[i + 1:] - maxes[i] <= outer)).all(axis=1)
+
+    if check_budget:
+        # Count only spatial candidates, before measuring or exporting any pair.
+        for i in range(len(model)):
+            budget -= int(np.count_nonzero(candidates(i)))
+            if budget < 0:
+                raise InputValidationError("ASSEMBLY_LIMIT_EXCEEDED", "Too many spatially overlapping chain pairs.")
+    for i, left in enumerate(model):
+        for offset in np.flatnonzero(candidates(i)):
+            yield left, model[i + 1 + offset]
+
+
+def chain_pairs(chains, views=None, radius=None, original_pair_budget=None):
     """Yield each pair of distinct author chains within one model once."""
     unique = {}
     for chain in chains:
@@ -253,8 +249,9 @@ def chain_pairs(chains):
     models = {}
     for chain in unique.values():
         models.setdefault((chain.get("assembly_id"), chain.get("model_index", 1)), []).append(chain)
-    for model in models.values():
-        for left, right in itertools.combinations(model, 2):
+    for (assembly, _), model in models.items():
+        budget = original_pair_budget if assembly is None else None
+        for left, right in _nearby_chains(model, views, radius, budget):
             if "_memberships" in left and left["_memberships"].isdisjoint(right["_memberships"]):
                 continue
             if left["chain_id"] != right["chain_id"]:
@@ -298,11 +295,9 @@ def measure_structure(structure):
     chains = structure["atom_data"]
     # Construct every all-atom view once. This also validates isolated chains
     # and atoms outside the C-alpha prefilter, including non-finite coordinates.
-    atoms = {chain["unique_chain_id"]: ContactView(chain) for chain in chains}
-    ca = {chain["unique_chain_id"]: ContactView(chain, "ca") for chain in chains
-          if (chain.get("molecule_type") or "").strip() == "Protein"}
+    atoms, ca = contact_views(chains)
     results = []
-    for left, right in chain_pairs(chains):
+    for left, right in chain_pairs(chains, atoms, radius_all, structure.get("_original_pair_budget")):
         kind = determine_interaction_type(left.get("molecule_type"), right.get("molecule_type"))
         if kind is None:
             continue

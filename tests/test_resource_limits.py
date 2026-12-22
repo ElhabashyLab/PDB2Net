@@ -385,7 +385,7 @@ def test_staged_pipeline_runs_expensive_stages_per_batch_and_exports_once(tmp_pa
         "process_molecule_info",
         lambda data: annotated_batches.append([entry["pdb_id"] for entry in data]),
     )
-    monkeypatch.setattr(pipeline, "_run_blast_annotation", lambda data: None)
+    monkeypatch.setattr(pipeline, "_run_blast_annotation", lambda data, **kwargs: None)
     monkeypatch.setattr(
         pipeline,
         "calculate_distances_with_ckdtree",

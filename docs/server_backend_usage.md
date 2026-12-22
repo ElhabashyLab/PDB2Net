@@ -338,6 +338,41 @@ strings as structured fields or rebuild Core's error classification in Web.
 Exclusion feedback remains required independently of the version handshake.
 Prepared-input analysis does not silently return a subset of requested entries.
 
+## Reproducing an analysis
+
+Use the existing summary and artifacts together. No additional report is required.
+
+- `pdb2net_version`, `config`, `structure_inputs` and `prepared_inputs` describe
+  the software, cutoffs, contact filters, requested policies, actual variants
+  and prepared revisions. `source_sha256` hashes the expanded input bytes.
+  Compression wrappers do not affect this digest.
+- `references.manifest_id` identifies the pinned reference set. The optional
+  `references.sifts_release` records the SIFTS table's date, PDB release and
+  UniProt release when stated in the standard header. It does not establish
+  the version of a separately installed Swiss-Prot search database.
+- `annotations.swissprot` includes the search limits, ordered threshold
+  fields and length ranges, decision counts, native lineage availability and
+  optional taxonomy digest. Query coverage is a base minimum. For hits
+  at least 40 bits and five identity percentage points above their respective
+  minima, coverage may fall five percentage points below that base.
+  `annotations.diamond.enabled` identifies whether
+  the optional fallback was enabled.
+- `annotations.uniprot_assigned`, `uniprot_unassigned` and
+  `unassigned_by_reason` distinguish actual IDs from other annotations.
+  Each retained chain instance counts once, including copies. Consult
+  warnings, skipped outputs and exclusion diagnostics before interpreting
+  missing results. Counts apply to the run, including combined outputs.
+- Chain nodes store the individual evidence. For selected sequence hits,
+  `alignment_identity_percent` is the search tool's percent identity,
+  `query_coverage_percent` is the reported query coverage or the aligned
+  query span as a percentage, and `search_evalue` is the hit E-value.
+  The observed-identity rule uses exact matches divided by the query span.
+  The rounded search percentage cannot reconstruct this decision.
+  `lineage_check` is unavailable without both resolved lineages.
+  `unassigned_reason` and `swissprot_decision` describe missing assignments
+  and Swiss-Prot selection. No sequence text or local reference paths are
+  needed in the public summary.
+
 ## Web UI Settings Model
 
 The recommended webserver model is:

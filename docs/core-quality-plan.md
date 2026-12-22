@@ -161,6 +161,22 @@ See the [validation summary](core-quality-audit.md).
 - Protein source labels use native path rules, including Windows drive and UNC
   paths, while preserving POSIX filenames and prepared-input source labels.
 
+## Automatic model and annotation validation
+
+The automatic model policy changes the prepared geometry fingerprint.
+Raw PDB, mmCIF and enriched mmCIF for 4CH1 selected the representative in
+position 6 with 605 atom contacts. Explicit first retained 559 contacts.
+A separate prepared run agreed with the automatic selection. Model positions
+with nonconsecutive file numbers, ambiguous declarations, compressed files
+and first-model cache rejection have regression coverage.
+
+AlphaFold filenames retain version and fragment identity across formats.
+A renamed PDB with conflicting UniProt DBREF now exercises real sequence
+search. The assignment summary distinguishes annotation evidence from
+assigned IDs. Chain nodes include decision and alignment evidence when
+available. No reference data or generated outputs are distributed by these
+changes.
+
 ## Remaining work
 
 The prepared-input transition and mixed-input orchestration are implemented.

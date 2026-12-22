@@ -30,7 +30,7 @@ import pandas as pd
 from .config_loader import config
 from .cx2_export import export_cx2_headless
 from .layout_engine import calculate_positions
-from .network_annotations import annotation_node_metadata
+from .network_annotations import annotation_node_metadata, unassigned_reason
 from .residue_types import count_polymer_lengths
 from .visual_style import (
     LINKED_IDENTITY_EDGE_STYLE,
@@ -530,6 +530,12 @@ def generate_nodes_from_atom_data(atom_data, pdb_id=None):
                 "nt_len": nt_len,
                 "node_kind": "chain",
             }
+        if reason := unassigned_reason(chain):
+            node["unassigned_reason"] = reason
+        for field in ("swissprot_decision", "alignment_identity_percent", "query_coverage_percent",
+                      "search_evalue", "lineage_check"):
+            if field in chain:
+                node[field] = chain[field]
         if "assembly_id" in chain:
             node.update(assembly_id=chain["assembly_id"], source_chain_id=chain["source_chain_id"],
                         assembly_operator=chain["operator"])

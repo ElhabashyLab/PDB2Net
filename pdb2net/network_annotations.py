@@ -13,6 +13,7 @@ import gemmi
 from .config_loader import config
 from .input_contract import InputValidationError
 from .reference_data import is_uniprot_accession, uniprot_key
+from .residue_types import NUCLEIC_ACID_TYPES
 
 ANNOTATION_DATABASES = ("uniprot", "pfam", "cath", "scop2")
 ANNOTATION_PIPELINE_VERSION = "pdb2net-sifts-fasta-search-annotations-v7"
@@ -465,6 +466,21 @@ def _segment_tooltip(database: str, segment: Mapping[str, Any]) -> str:
         details.append("best mapping")
     suffix = f"; {'; '.join(details)}" if details else ""
     return f"{labels[database]}: {accession}{suffix}"
+
+
+def unassigned_reason(chain):
+    """Explain a missing UniProt assignment without inferring an extra match."""
+    if chain.get("uniprot_id") not in (None, "", "Unknown"):
+        return None
+    if chain.get("molecule_type") in NUCLEIC_ACID_TYPES:
+        return "nucleic_acid"
+    if chain.get("annotation_confidence") == "ambiguous":
+        return "multiple_sifts_accessions"
+    if chain.get("annotation_source") == "diamond_uniref90":
+        return "uniref_cluster_only"
+    if chain.get("annotation_source") == "blastp_swissprot" and chain.get("matched_id"):
+        return "invalid_uniprot_accession"
+    return chain.get("search_skipped") or chain.get("swissprot_decision") or "unassigned"
 
 
 def annotation_node_metadata(

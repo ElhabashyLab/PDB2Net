@@ -673,6 +673,9 @@ def _apply_direct_uniprot_to_structure(structure: Dict[str, Any], debug: bool = 
         return False
 
     chain["uniprot_id"] = accession
+    chain["annotation_source"] = "direct_uniprot"
+    chain["matched_database"] = "UniProtKB"
+    chain["matched_id"] = accession
     chain["molecule_type"] = "Protein"
     chain["molecule_name"] = _lookup_direct_uniprot_name(accession) or f"UniProt: {accession}"
     _diag_inc("direct_uniprot_assigned")
@@ -1595,6 +1598,15 @@ def parallel_blast_search(
             chain["matched_id"] = hit.matched_id or hit.accession
             chain["representative_accession"] = hit.representative_accession or hit.accession
             chain["annotation_confidence"] = hit.confidence
+            chain["alignment_identity_percent"] = float(hit.pident)
+            chain["query_coverage_percent"] = round(hit.qcov * 100, 6)
+            chain["search_evalue"] = float(hit.evalue)
+            if hit.source == "blastp_swissprot":
+                source, target = chain.get("native_taxid"), _hit_taxid(hit.title)
+                checked = taxonomy and taxonomy.lineage(source) and taxonomy.lineage(target)
+                chain["lineage_check"] = "unavailable"
+                if checked:
+                    chain["lineage_check"] = "incompatible" if taxonomy.incompatible(source, target) else "compatible"
 
             assign_uniprot = True
             if hit.source == "diamond_uniref90":
@@ -1678,6 +1690,7 @@ def parallel_blast_search(
 
             sequence, passes_quality = _prepare_blast_sequence(chain)
             if not sequence:
+                chain["search_skipped"] = "no_query_sequence"
                 _diag_inc("pre_skip_empty_sequence")
                 if debug:
                     print(f"[BLASTSEL][{label}] SKIP: empty sequence (residues={len(chain.get('residues', []))})")
@@ -1689,6 +1702,7 @@ def parallel_blast_search(
                 print(f"[BLASTSEL][{label}] candidate mol_type={mt or 'Unknown'} qlen={len(sequence)} Xfrac={x_fraction:.3f}")
 
             if not passes_quality:
+                chain["search_skipped"] = "too_many_unknown_residues"
                 _diag_inc("pre_skip_xfrac")
                 mt1 = (chain.get("molecule_type") or "").strip()
                 if mt1 in ("", "Unknown") or chain.get("molecule_type") is None:

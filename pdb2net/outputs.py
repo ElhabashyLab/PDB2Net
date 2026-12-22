@@ -386,6 +386,8 @@ def _public_config(value: object) -> dict[str, Any]:
 def _public_references(value: object) -> dict[str, Any]:
     raw = value if isinstance(value, Mapping) else {}
     result: dict[str, Any] = {"manifest_id": raw.get("manifest_id")}
+    if raw.get("sifts_release"):
+        result["sifts_release"] = raw["sifts_release"]
     return result
 
 
@@ -627,6 +629,10 @@ def _public_input_metadata(internal_summary: Mapping[str, Any], *, success: bool
         if not isinstance(value, Mapping):
             continue
         fields = {"file", "identity", "format", "kind", "embedded_annotation_counts"}
+        if "source_sha256" in value:
+            if not isinstance(value["source_sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", value["source_sha256"]):
+                raise InputValidationError("INVALID_WEB_OUTPUT_CONTRACT", "Invalid structure content digest.")
+            fields.add("source_sha256")
         if "alphafold" in value:
             model = StructureIdentity.from_mapping(identities[index]).alphafold_model if index < len(identities) else None
             if model is None or value["alphafold"] != model:
@@ -667,8 +673,9 @@ def _public_input_metadata(internal_summary: Mapping[str, Any], *, success: bool
         }
         if "coordinates" in value:
             public.update(coordinates=value["coordinates"], variants=value["variants"])
-        if "alphafold" in value:
-            public["alphafold"] = value["alphafold"]
+        for key in ("alphafold", "source_sha256"):
+            if key in value:
+                public[key] = value[key]
         structures.append(public)
     if success:
         if not files or len(files) != len(identities) or len(files) != len(structures):

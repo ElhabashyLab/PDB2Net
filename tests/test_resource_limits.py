@@ -305,6 +305,8 @@ def test_annotation_summary_counts_sifts_and_database_hits() -> None:
 
     assert summary["chains_total"] == 4
     assert summary["chains_annotated"] == 3
+    assert summary["uniprot_assigned"] == summary["uniprot_unassigned"] == 2
+    assert summary["unassigned_by_reason"] == {"uniref_cluster_only": 1, "unassigned": 1}
     assert summary["chains_unannotated"] == 1
     assert summary["by_source"] == {
         "blast_swissprot": 1,
@@ -313,6 +315,15 @@ def test_annotation_summary_counts_sifts_and_database_hits() -> None:
     }
     assert summary["by_database"] == {"Swiss-Prot": 1, "UniProtKB": 1, "UniRef90": 1}
     assert summary["by_confidence"] == {"high": 1, "medium": 1, "not_reported": 1}
+
+
+def test_invalid_accession_is_distinct_from_a_successful_alignment():
+    from pdb2net.cytoscape import generate_nodes_from_atom_data
+    chain = {"annotation_source": "blastp_swissprot", "matched_id": "BAD_ID",
+             "swissprot_decision": "unique_full_observed_match", "molecule_type": "Protein"}
+    node, = generate_nodes_from_atom_data([chain])
+    assert node["unassigned_reason"] == "invalid_uniprot_accession"
+    assert node["swissprot_decision"] == "unique_full_observed_match"
 
 
 def test_staged_pipeline_runs_expensive_stages_per_batch_and_exports_once(tmp_path: Path, monkeypatch) -> None:

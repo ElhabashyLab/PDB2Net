@@ -110,6 +110,32 @@ def _literal_cx2() -> str:
     )
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_summary_omits_arbitrary_diamond_strings(monkeypatch, enabled):
+    from pdb2net import pipeline
+    monkeypatch.setitem(pipeline.config, "diamond", {
+        "enabled": enabled, "sensitivity": "/private/source", "assign_uniprot_id": "/private/database",
+    })
+    summary = pipeline._annotation_summary([])
+    assert summary["diamond"]["enabled"] is enabled
+    assert "/private" not in json.dumps(summary)
+    assert summary["swissprot"]["coverage_relaxation"]["subtract_coverage_fraction"] == 0.05
+
+
+def test_only_public_release_numbers_are_exposed_from_sifts(tmp_path, monkeypatch):
+    from pdb2net import pipeline
+    from pdb2net.outputs import _public_references
+
+    source = tmp_path / "sifts.tsv"
+    monkeypatch.setitem(pipeline.config, "sifts_tsv_path", str(source))
+    source.write_text("# 2026/12/13 - 17:01 | PDB: 50.26 | UniProt: 2026.04\n")
+    refs = _public_references(pipeline._reference_summary())
+    assert refs["sifts_release"] == {"date": "2026/12/13", "pdb": "50.26", "uniprot": "2026.04"}
+    assert str(tmp_path) not in str(refs)
+    source.write_text("# arbitrary private header\n")
+    assert "sifts_release" not in _public_references(pipeline._reference_summary())
+
+
 def test_write_run_manifest_is_additive_and_machine_readable(tmp_path: Path) -> None:
     paths = create_run_output_paths(str(tmp_path), timestamp="2026-01-02_03-04-05")
 

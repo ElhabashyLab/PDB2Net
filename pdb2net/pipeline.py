@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import math
 import os
+import re
 import shutil
 import sys
 import time
@@ -47,6 +48,7 @@ from .network_annotations import (
     apply_embedded_annotations,
     embedded_annotation_counts,
     network_annotation_config,
+    unassigned_reason,
 )
 from .outputs import (
     MAX_WEB_ARTIFACTS,
@@ -855,6 +857,7 @@ def _annotation_summary(combined_data: List[Dict[str, Any]]) -> Dict[str, Any]:
     taxonomy = configured_taxonomy()
     chains_total = 0
     chains_annotated = 0
+    unassigned = Counter()
     embedded_counts: Counter[str] = Counter()
     enriched_structures = 0
     enriched_chains = 0
@@ -867,6 +870,8 @@ def _annotation_summary(combined_data: List[Dict[str, Any]]) -> Dict[str, Any]:
 
         for chain in chains:
             chains_total += 1
+            if reason := unassigned_reason(chain):
+                unassigned[reason] += 1
             if chain.get("swissprot_decision"):
                 decisions[chain["swissprot_decision"]] += 1
                 if taxonomy and taxonomy.lineage(chain.get("native_taxid")):
@@ -893,9 +898,27 @@ def _annotation_summary(combined_data: List[Dict[str, Any]]) -> Dict[str, Any]:
                 by_confidence[confidence or "not_reported"] += 1
 
     annotation_cfg = network_annotation_config()
+    policy = _search_policy_payload()
+    diamond = policy["diamond"]
+    if not diamond["enabled"]:
+        diamond = {"enabled": False}
+    else:
+        if diamond["sensitivity"] not in {"default", "fast", "mid-sensitive", "sensitive",
+                                          "more-sensitive", "very-sensitive", "ultra-sensitive"}:
+            del diamond["sensitivity"]
+        if diamond["assign_uniprot_id"] not in {"never", "always", "high_confidence"}:
+            del diamond["assign_uniprot_id"]
     return {
+        "uniprot_assigned": chains_total - sum(unassigned.values()),
+        "uniprot_unassigned": sum(unassigned.values()),
+        "unassigned_by_reason": dict(sorted(unassigned.items())),
+        "diamond": diamond,
         "swissprot": {
-            **_search_policy_payload()["swissprot"],
+            **policy["swissprot"],
+            "threshold_fields": ["max_evalue", "base_query_coverage_fraction", "min_identity_percent", "min_bitscore"],
+            "threshold_length_ranges": {"short": "<80", "medium": "80-199", "long": ">=200"},
+            "coverage_relaxation": {"min_extra_bitscore": 40, "min_extra_identity_points": 5,
+                                    "subtract_coverage_fraction": 0.05},
             "taxonomy_sha256": taxonomy.generation if taxonomy else None,
             "decisions": dict(sorted(decisions.items())),
             "queries_with_native_lineage": with_lineage,
@@ -934,6 +957,7 @@ def _structure_input_summary(combined_data: List[Dict[str, Any]]) -> List[Dict[s
                 "format": str(structure.get("input_format") or "unknown"),
                 "kind": str(structure.get("input_kind") or "unknown"),
                 **({"alphafold": model} if model else {}),
+                **({"source_sha256": structure["source_sha256"]} if structure.get("source_sha256") else {}),
                 **({"coordinates": structure["coordinates"], "variants": structure["variants"]}
                    if "variants" in structure else {}),
                 "embedded_annotation_counts": dict(
@@ -1012,6 +1036,22 @@ def _reference_file_metadata(path_value: object) -> Dict[str, Any]:
     }
 
 
+def _sifts_release():
+    """Only expose the public release fields from a recognized SIFTS header."""
+    path = config.get("sifts_tsv_path")
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as stream:
+            header = stream.readline(256).decode("ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+    match = re.fullmatch(r"# (\d{4}/\d\d/\d\d) - \d\d:\d\d \| PDB: ([\d.]+) \| UniProt: ([\d.]+)", header)
+    if match:
+        return {"date": match[1], "pdb": match[2], "uniprot": match[3]}
+    return None
+
+
 def _reference_summary() -> Dict[str, Any]:
     """Record reference identity and lightweight file metadata without hashing large data."""
     blast_db_path = str(config.get("blast_db_path") or "")
@@ -1029,6 +1069,7 @@ def _reference_summary() -> Dict[str, Any]:
         "manifest_id": str(config.get("reference_manifest_id") or "") or None,
         "pdb_fasta": _reference_file_metadata(config.get("pdb_fasta_path")),
         "sifts_tsv": _reference_file_metadata(config.get("sifts_tsv_path")),
+        "sifts_release": _sifts_release(),
         "uniprot_fasta": _reference_file_metadata(config.get("uniprot_fasta_path")),
         "blast_database": {
             "prefix": str(blast_prefix) if blast_prefix else None,

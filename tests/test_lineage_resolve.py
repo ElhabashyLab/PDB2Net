@@ -111,6 +111,10 @@ def test_search_once_decide_per_context_and_cache_both_outcomes(tmp_path, monkey
         ]
         data = [{"pdb_id": "1ABC", "file_path": "1abc.cif", "atom_data": chains}]
         matcher.parallel_blast_search(data)
+        assert chains[0]["lineage_check"] == "compatible"
+        assert chains[0]["alignment_identity_percent"] == chains[0]["query_coverage_percent"] == 100
+        assert chains[0]["search_evalue"] == 1e-70
+        assert "alignment_identity_percent" not in chains[2]
         return [c.get("uniprot_id") for c in chains], pipeline._annotation_summary(data)["swissprot"]
 
     monkeypatch.setattr(matcher.SearchProcesses, "run", search)

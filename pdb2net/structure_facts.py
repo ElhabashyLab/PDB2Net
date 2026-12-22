@@ -199,6 +199,7 @@ def _materialize_validated_facts(value, *, use_embedded_sifts, native_source):
         "pdb_id": identity["display_id"], "file_path": "pdb:" + identity["canonical_id"],
         "structure_identity": dict(identity), "atom_data": chains, "coordinates": value["coordinates"],
         "input_format": value["input_format"], "input_kind": value["input_kind"],
+        "source_sha256": value["source_sha256"],
         "input_warnings": copy.deepcopy(value["warnings"]),
         "embedded_annotation_counts": embedded_annotation_counts(chains),
     }

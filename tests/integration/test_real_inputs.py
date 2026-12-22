@@ -430,6 +430,8 @@ def test_real_file_through_public_cli(filename, tmp_path, data_files, reference_
     summary = run(tmp_path / "run", [source])
     assert summary["counts"]["structures"] == 1
     assert summary["counts"]["chains"] > 0
+    payload = gzip.decompress(source.read_bytes()) if source.suffix == ".gz" else source.read_bytes()
+    assert summary["structure_inputs"][0]["source_sha256"] == hashlib.sha256(payload).hexdigest()
     nodes, edges = chain_export(tmp_path / "run", summary)
     assert {n["name"].split(":")[-1] for n in nodes} == set(expected["chains"])
     for node in nodes:
@@ -503,8 +505,13 @@ def test_wrong_alphafold_pdb_filename_uses_real_sequence_search(tmp_path, data_f
     summary = run(root, [(data_files[AF + ".pdb"], "AF-Q9Y490-F1-model_v6.pdb")])
     assert [w["code"] for w in summary["warnings"]] == ["UNIPROT_FILENAME_DBREF_MISMATCH"]
     assert summary["annotations"]["by_source"] == {"blastp_swissprot": 1}
-    nodes, _ = chain_export(root, summary)
+    (file,) = (root / "web/networks").glob("Chain_*.cx2")
+    nodes = [node["v"] for block in json.loads(file.read_text()) for node in block.get("nodes", [])]
     assert [node["uniprot_id"] for node in nodes] == ["P69905"]
+    assert nodes[0]["query_coverage_percent"] == 100
+    assert nodes[0]["alignment_identity_percent"] == 100
+    assert nodes[0]["swissprot_decision"] == "unique_full_observed_match"
+    assert nodes[0]["lineage_check"] == "unavailable"
 
 
 def test_conflict_and_duplicate_inputs_are_diagnostic_only(tmp_path, data_files):

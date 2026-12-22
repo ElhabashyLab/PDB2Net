@@ -549,6 +549,20 @@ style and technical layout attraction are independent of this value. When
 analyzing contact topology, filter by `interaction` to exclude identity links;
 a zero weight alone does not exclude them from unweighted graph statistics.
 
+### Checking an assignment
+
+The chain network retains the evidence for each assignment. Inspect
+`annotation_source`, `matched_id` and `annotation_confidence`. For a selected
+sequence hit, alignment identity and query coverage are percentages. BLASTP
+also records whether both organism lineages were available and compatible.
+An unassigned chain carries a reason, including ambiguous SIFTS mappings
+and nucleic acids. One structural contact alone cannot demonstrate that two
+molecules interact in their biological setting.
+
+The [run summary](docs/server_backend_usage.md#reproducing-an-analysis)
+combines input checksums, coordinate selections, search settings, reference
+identity, assignment counts, warnings and exclusions.
+
 ### Choosing coordinates
 
 The default `structure_assembly_policy: "auto"` uses biological assembly 1 or

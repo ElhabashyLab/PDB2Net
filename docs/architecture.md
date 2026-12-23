@@ -41,8 +41,10 @@ inspection/identity/parsing stages, including parsed structures with no supporte
 chains. Each exclusion becomes an `INPUT_FILE_SKIPPED` diagnostic; only usable
 structures enter annotation, contact calculation and final aggregation. There
 is no additional full parsing pass. Resource limits still count the submitted
-inputs. Unexpected, integrity, resource and operational failures abort the run;
-if no usable structures remain, the run fails with the collected diagnostics.
+inputs. Integrity, storage and operational failures abort the run. A web job
+requesting networks can retain completed outputs when an optional contact
+table exceeds the row or byte budget. If no usable structures remain, the run
+fails with the collected diagnostics.
 The complete status/count interpretation is documented in
 [Server Backend Usage](server_backend_usage.md#file-exclusions-and-result-status).
 Prepared-input analysis validates all supplied structures and fails rather

@@ -11,8 +11,16 @@ as current compatibility requirements.
   structure Python API. External adapters own persistence and offline updates.
 - Preserve unfiltered geometry and streamed atom contacts while performing
   annotation, interaction selection and detailed export with current references.
-- Publish capability schema 4, CLI contract 3, Web output contract 3.1 and
-  structure facts schema 1. Keep scientific CX2/CSV behavior and local `run`.
+- Publish capability schema 4, CLI contract 3, Web output contract 3.2 and
+  structure facts schema 2. Keep the standalone `run` command.
+- Support deposited biological assemblies and numbered model positions.
+  Automatic selection uses a unique declared NMR representative when present.
+  Build new prepared facts and contact streams for the automatic model profile.
+- Process large symmetry expansions on demand, with bounded search trees and
+  spatial checks before measuring candidate pairs.
+- Support network CSV and GraphML alongside CX2. For web runs requesting
+  networks, report optional atom-contact tables omitted due to row or byte
+  limits and keep other complete outputs.
 - Add validated path-free prepared-input provenance and retain independent
   scientific expectations in raw/prepared and installed-package regressions.
 - Support mixed raw/prepared analysis with one output budget; provenance describes

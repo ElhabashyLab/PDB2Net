@@ -252,9 +252,9 @@ For server or read-only reference-data deployments, set `blast_cache_path` (or
 `PDB2NET_BLAST_CACHE_PATH`) to a writable SQLite file outside the BLAST database
 directory. If unset, PDB2Net keeps the previous default next to `blast_db_path`.
 
-For automated webserver jobs, keep `open_in_cytoscape: false`, set
-`blast_cache_path` to a writable cache directory, and leave
-`structure_model_policy: "auto"` for automatic NMR selection.
+For automated jobs, keep `open_in_cytoscape: false` and use
+`structure_model_policy: "auto"` for automatic NMR selection. To disable the
+persistent BLAST cache, set `PDB2NET_BLAST_CACHE=0` before starting Core.
 
 For model selection `"all"`, disable both protein-network outputs. They require a single model.
 
@@ -270,8 +270,10 @@ For model selection `"all"`, disable both protein-network outputs. They require 
 }
 ```
 
-Detailed CSVs then use model-qualified chain IDs such as `1ABC:model2:A` in
-`Chain_A` and `Chain_B`. Both `"auto"` and `"first"` keep author chain IDs.
+Detailed CSVs use model-qualified chain IDs such as `1ABC:model2:A` for
+`"all"` or a numbered model position. With `"auto"` and `"first"`, the
+chain columns use the selected chain labels. Additional assembly copies
+receive distinct labels such as `A.2`.
 
 ### Swiss-Prot chain annotation
 
@@ -455,8 +457,9 @@ that all contacts coexist in one conformation.
 
 The existing cutoffs remain: protein pairs need at least ten Cα site pairs at
 ≤12 Å and one heavy-atom site pair at ≤5 Å; pairs involving DNA/RNA need at least
-one heavy-atom site pair at ≤5 Å. The default uses the first structure model;
-`structure_model_policy: "all"` processes models separately without cross-model
+one heavy-atom site pair at ≤5 Å. The default uses the unique declared NMR
+representative when available and otherwise the first model.
+`structure_model_policy: "all"` keeps models separate without cross-model
 contacts or merging. No AlphaFold confidence filter is applied.
 
 A supported chain without eligible heavy contact atoms is omitted with
@@ -472,8 +475,10 @@ files; `resources.input.files` retains the original input count. A successful
 run with exclusions exits with code 0, so automation must also inspect warnings
 when it requires the entire submitted dataset. Combined networks contain only
 the analyzed subset. If no input is usable, the run fails and retains all file
-diagnostics without publishing results. Resource, integrity, tool and unexpected
-program failures still abort the run. This adds no separate full parsing pass.
+diagnostics without publishing results. Integrity, storage and tool failures
+still abort the run. When web output includes networks, an optional contact CSV
+that exceeds its row or byte budget can be omitted with a warning.
+See [web output limits](docs/server_backend_usage.md).
 
 An empty or whitespace-only chain identifier in a selected model produces
 `MISSING_CHAIN_ID` and excludes the whole file, even if it also contains named
@@ -650,13 +655,9 @@ identity links. Atom-contact export is independent of the network formats.
 
 ## Network types
 
-**PDB2Net** generates several network representations:
-
-1. **Chain Interaction Network (per PDB)** — Nodes: chains; Edges: interactions  
-2. **Combined Chain Network** — All chains across all PDBs  
-3. **Protein Network (per PDB)** — Nodes: UniProt IDs; Edges aggregated over chains  
-4. **Combined Protein Network** — UniProt nodes across all PDBs
-
+See [the four network outputs](#what-the-four-network-outputs-mean) for
+per-structure graphs, protein aggregation and the shared identities
+required for combined networks.
 
 ## Cytoscape Behavior (important)
 

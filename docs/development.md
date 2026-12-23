@@ -114,11 +114,11 @@ cd /tmp
 The checker rejects source-tree imports and environments containing
 `py4cytoscape`. This check needs no BLAST database or reference download.
 
-Run only the real cases with `.venv/bin/python -m pytest tests/integration -q -ra`.
-For an explicitly smaller selection, use `-m "not integration"`. Collection and
-non-integration tests do not require BLAST or load the real dataset. Actual real
-runs require local `blastp` and `makeblastdb`; missing tools fail clearly rather
-than silently skipping these checks. CI installs both, plus DIAMOND for the
+Run the marked integration cases with
+`.venv/bin/python -m pytest -m integration -q -ra`. They include tests outside
+`tests/integration/`. For a smaller selection, use `-m "not integration"`.
+Some of these tests still read frozen real structures. Full search checks
+require local `blastp` and `makeblastdb`. Missing tools fail those checks. CI installs both, plus DIAMOND for the
 existing separate mini-UniRef90 check, under Python 3.11 and 3.12.
 
 The [fixture README](../tests/fixtures/core_reference/README.md) lists every
@@ -262,7 +262,8 @@ Reference-loader caches follow a one-generation-per-process contract. New
 reference generations require new paths/manifest IDs and a fresh process (or
 notebook kernel); changing config alone does not invalidate RAM lookups.
 `tests/test_reference_data.py` exercises fresh-process annotation, repeatability,
-search-cache separation and changed store profiles with tiny local references.
+search-cache separation and a stable geometry profile across reference
+changes using tiny local references.
 This work intentionally does not change reference loading or add memory profiling.
 
 Copy the example local config and adjust paths:
@@ -377,10 +378,10 @@ Do not run full batch jobs on large datasets during routine development. Use tin
 
 ## Detailed interaction CSVs
 
-With `structure_model_policy: "auto"` or `"first"`, `Chain_A` and `Chain_B` contain the
-author chain IDs. With `"all"`, they contain the same model-qualified IDs used
-by the chain networks, for example `1ABC:model2:A`. This distinguishes contacts
-from different models without changing the CSV columns.
+With `structure_model_policy: "auto"` or `"first"`, `Chain_A` and `Chain_B` use the
+selected chain labels, including distinct assembly copies such as `A.2`. With
+`"all"` or an explicit numbered position, they contain the model-qualified IDs
+used by the chain networks, for example `1ABC:model2:A`.
 
 `Residue_A` and `Residue_B` retain the author residue number and any insertion
 code before the residue name: for example `10:ALA` and `10A:ALA` identify

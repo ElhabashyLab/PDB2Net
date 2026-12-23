@@ -3,7 +3,7 @@
 Assembly and numbered model selection require capabilities 4, CLI 3, output
 3.2 and facts 2. Verify raw and prepared geometry with the focused coordinate
 tests and the original-coordinate regression suite. The local Python 3.12
-suite passed 912 tests, including the independent 1A8O BIOMT checks,
+suite passed 963 tests, including the independent 1A8O BIOMT checks,
 the model/assembly selection matrix, large-file regressions, mutable-chain
 coordinate checks, exact query grouping across batches and contact-label
 validation at the text and length boundaries. An installed package reproduced the
@@ -160,6 +160,24 @@ See the [validation summary](core-quality-audit.md).
   checkout without the Cytoscape extra.
 - Protein source labels use native path rules, including Windows drive and UNC
   paths, while preserving POSIX filenames and prepared-input source labels.
+
+## Large assembly validation
+
+A local comparison with the previous implementation on 1,000 inputs matched
+the facts, native evidence and ordered contact digests for 999 structures
+(9,903,306 rows). Both versions reported `NO_VALID_CHAINS` for the remaining
+input. After correcting the pair budget for shared subsets, all 247 inputs
+with multiple assemblies matched again.
+
+For 5J7V, preparation covered the original coordinates and all four deposited
+assemblies on one CPU. Writing the 31,245,233 contacts to a single gzip stream
+took about 523 seconds including preparation. Peak process RSS including the
+subsequent facts check was 211 MiB. Reading and validating every row reproduced
+the SHA-256 digest of the previously computed reference stream. Raw geometric
+counts for all four assemblies also matched their references for both 5J7V
+and 8CTA. These measurements exclude annotation, layout and downstream storage
+limits. Ruff and the isolated
+installed-wheel raw/prepared check also passed.
 
 ## Automatic model and annotation validation
 

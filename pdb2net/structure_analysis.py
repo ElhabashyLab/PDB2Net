@@ -164,7 +164,8 @@ def prepare_structure(source, profile=None, contact_sink=None, *, native_source_
     atoms, ca = contact_views(structure["atom_data"], prepare=True)
     pairs = []
     for left, right in chain_pairs(structure["atom_data"], atoms, profile["all_atoms_radius"],
-                                   structure.get("_original_pair_budget")):
+                                   structure.get("_original_pair_budget"),
+                                   spatial_budget=structure.get("_spatial_pair_budget")):
         a, b = left["unique_chain_id"], right["unique_chain_id"]
         all_count = count_contacts(atoms[a], atoms[b], profile["all_atoms_radius"])
         if not all_count:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from copy import copy
 from dataclasses import dataclass
 from fractions import Fraction
 import math
@@ -159,11 +161,7 @@ class ContactView:
     def __init__(self, chain, extraction_type="all_atoms", *, positions=None, templates=None):
         if positions is None:
             positions = list(contact_positions(chain, extraction_type))
-        self.coordinates = np.array([p.coordinates for p in positions], dtype=float).reshape(-1, 3)
-        self.tree = cKDTree(self.coordinates) if positions else None
-        self.mins = self.tree.mins if self.tree is not None else ()
-        self.maxes = self.tree.maxes if self.tree is not None else ()
-        self.coordinate_scale = max(abs(min(self.mins)), abs(max(self.maxes))) if positions else 0.
+        self._index(np.array([p.coordinates for p in positions], dtype=float).reshape(-1, 3))
         if templates is not None:
             labels = tuple((p.site, p.residue, p.altloc, p.original_residue) for p in positions)
             shared = templates.get(labels)
@@ -176,6 +174,13 @@ class ContactView:
             self.groups = self._groups(positions)
         self.has_alternatives = len(self.groups) != len(positions)
 
+    def _index(self, coordinates):
+        self.coordinates = coordinates
+        self.tree = cKDTree(coordinates) if len(coordinates) else None
+        self.mins = self.tree.mins if self.tree is not None else ()
+        self.maxes = self.tree.maxes if self.tree is not None else ()
+        self.coordinate_scale = max(abs(min(self.mins)), abs(max(self.maxes))) if len(coordinates) else 0.
+
     @staticmethod
     def _groups(positions):
         groups: dict[SiteKey, list[int]] = {}
@@ -184,12 +189,94 @@ class ContactView:
         return groups
 
 
+def _transform(coordinates, operation):
+    # Match Gemmi's order of operations without rounding intermediate points.
+    rotation, translation = operation
+    x, y, z = coordinates.T
+    return np.column_stack([((x * row[0] + y * row[1]) + z * row[2]) + offset
+                            for row, offset in zip(rotation, translation)])
+
+
+class _PlacementCache:
+    """One structure's search trees, bounded by both copy count and actual positions."""
+
+    MAX_VIEWS = 48
+    MAX_POSITIONS = 250_000
+
+    def __init__(self):
+        self.views = OrderedDict()
+        self.size = 0
+
+    def get(self, template, operation):
+        key = template, operation
+        if key in self.views:
+            self.views.move_to_end(key)
+            return self.views[key]
+        # Share only the site labels and groups of the exact source selection.
+        view = copy(template)
+        view._index(_transform(template.coordinates, operation))
+        view.positions = _IndexedPositions(template.positions.labels, view.coordinates)
+        size = len(view.coordinates)
+        if size <= self.MAX_POSITIONS:
+            while len(self.views) >= self.MAX_VIEWS or self.size + size > self.MAX_POSITIONS:
+                self.size -= len(self.views.popitem(last=False)[1].coordinates)
+            self.views[key] = view
+            self.size += size
+        return view
+
+
+class _PlacedView:
+    """Keep the tight box for each copy until a pair needs its actual tree."""
+    __slots__ = ("template", "operation", "cache", "mins", "maxes", "coordinate_scale")
+
+    def __init__(self, template, residues, cache):
+        self.template = template
+        self.operation = residues.rotation, residues.translation
+        self.cache = cache
+        points = _transform(template.coordinates, self.operation)
+        if not np.isfinite(points).all():
+            raise InputValidationError("INVALID_ASSEMBLY", "Non-finite transformed atom coordinates.")
+        self.mins = points.min(axis=0)
+        self.maxes = points.max(axis=0)
+        self.coordinate_scale = max(abs(min(self.mins)), abs(max(self.maxes)))
+
+
+def _resolve(view):
+    if isinstance(view, _PlacedView):
+        return view.cache.get(view.template, view.operation)
+    return view
+
+
 def contact_views(chains, *, prepare=False):
     """Build both searches in one pass. Sharing is scoped to one structure."""
+    from .coordinates import PlacedResidues
+
     atoms, ca = {}, {}
+    sources = {}
+    placed = None
     templates = {} if len(chains) >= 64 or any("assembly_id" in c for c in chains) else None
     for chain in chains:
         key = chain["unique_chain_id"]
+        residues = chain.get("residues")
+        if isinstance(residues, PlacedResidues):
+            if placed is None:
+                placed = _PlacementCache()
+            # All selections are already live in this input. The dictionary
+            # is local to this pass and keyed by the exact source list.
+            source_id = id(residues.source)
+            if source_id not in sources:
+                positions = list(contact_positions(dict(chain, residues=residues.source)))
+                sources[source_id] = (
+                    ContactView(chain, positions=positions, templates=templates),
+                    ContactView(chain, positions=[p for p in positions if p.atom_name == "CA"], templates=templates),
+                )
+            heavy, alpha = sources[source_id]
+            atoms[key] = _PlacedView(heavy, residues, placed)
+            if prepare or (chain.get("molecule_type") or "").strip() == "Protein":
+                ca[key] = _PlacedView(alpha, residues, placed) if alpha.tree is not None else alpha
+            if prepare:
+                chain.pop("residues")
+            continue
         positions = list(contact_positions(chain))
         atoms[key] = ContactView(chain, positions=positions, templates=templates)
         if prepare or (chain.get("molecule_type") or "").strip() == "Protein":
@@ -236,7 +323,8 @@ def _contact_distance(a, b, radius: float, guard: float):
     return distance if distance < radius else None
 
 
-def count_contacts(left: ContactView, right: ContactView, radius: float) -> int:
+def count_contacts(left: ContactView | _PlacedView, right: ContactView | _PlacedView, radius: float) -> int:
+    left, right = _resolve(left), _resolve(right)
     if left.tree is None or right.tree is None:
         return 0
     inner, outer, guard = _radius_bounds(left, right, radius)
@@ -270,8 +358,9 @@ def count_contacts(left: ContactView, right: ContactView, radius: float) -> int:
     return total
 
 
-def unique_contacts(left: ContactView, right: ContactView, radius: float, *, budget=None):
+def unique_contacts(left: ContactView | _PlacedView, right: ContactView | _PlacedView, radius: float, *, budget=None):
     """Yield one minimum-distance witness per site pair, bounded by one right site."""
+    left, right = _resolve(left), _resolve(right)
     if left.tree is None or right.tree is None:
         return
     inner, outer, guard = _radius_bounds(left, right, radius)

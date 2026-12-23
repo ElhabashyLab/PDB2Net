@@ -46,14 +46,24 @@ Original model numbers and any uniquely identified NMR representative are
 recorded in the run summary. Explicit selections override the default. Models without usable chains can leave gaps in the output.
 
 Missing explicit selections and malformed operations fail with diagnostics.
-Expansion is bounded per input at 256 definitions, 50,000 chain instances,
-2,000,000 positions per expanded assembly and across independent expansions,
-and 2,000,000 candidate chain pairs. A complete single-model identity
-operation uses the original atoms directly. It counts spatially possible
-chain pairs against the remaining budget before contact measurement. Distinct
-geometries retain their expansion limits. Choose a smaller assembly or original
-coordinates if a limit applies. Prepared analysis requires matching facts
-and a model choice compatible with the automatic position.
+Assembly processing allows up to 256 definitions and 50,000 chain instances
+per input. A complete single-model identity operation reuses the original
+coordinates. Independent expansions can place up to 50 million atom positions
+in total, with the same ceiling on any one expansion. Above 2 million placed
+positions or 2 million theoretical pairs, Core processes copies on demand.
+The distinct source selections for those copies must fit within 2 million
+atom positions. Repeated copies of the same selection count once toward
+this source limit.
+
+Large expansions must fit within 2 million candidate chain pairs after
+a conservative spatial check. Shared original chains contribute a pair
+only once within a model and only if a requested view contains both chains.
+Independently transformed groups are checked separately against the shared
+budget. The spatial check never decides whether two atoms are in contact.
+
+If a limit applies, choose a smaller assembly or the original coordinates.
+Prepared analysis requires matching facts and a model choice compatible
+with the automatic position.
 
 ## Four output views
 

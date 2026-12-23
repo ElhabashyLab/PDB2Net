@@ -16,7 +16,10 @@ from .structure_identity import ChainIdentity
 # Bound products before enumerating operators or allocating transformed atoms.
 MAX_ASSEMBLIES = 256
 MAX_COPIES = 50_000
-MAX_EXPANDED_ATOMS = 2_000_000
+# Keep the existing resident geometry budget. Large copies may revisit the same
+# source positions, but total placement work (including discarded atoms) is bounded.
+MAX_EAGER_ATOMS = 2_000_000
+MAX_EXPANDED_ATOMS = 50_000_000
 MAX_CANDIDATES = 2_000_000
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 ORIGINAL = "asymmetric_unit"
@@ -231,8 +234,8 @@ def selected_ids(info, policy, ids):
 class _TransformedAtoms:
     """Share source records across copies, with a picklable rigid operation."""
     source: object
-    rotation: list
-    translation: list
+    rotation: list | tuple
+    translation: list | tuple
 
     def __len__(self):
         return len(self.source)
@@ -246,15 +249,57 @@ class _TransformedAtoms:
         return list(self)[index]
 
 
-def _copy_chain(chain, residues, key, label, name, transform):
+@dataclass(slots=True)
+class PlacedResidues:
+    """One exact residue selection and its rigid operation, safe to send to a parser client."""
+    source: list
+    rotation: tuple
+    translation: tuple
+
+    def __len__(self):
+        return len(self.source)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        res = self.source[index]
+        return dict(res, atoms=_TransformedAtoms(res["atoms"], self.rotation, self.translation))
+
+
+def _copy_chain(chain, residues, key, label, name, transform, *, streamed):
     original = ChainIdentity.from_mapping(chain["chain_identity"])
     identity = ChainIdentity(original.structure_key, f"{original.structure_display_id}:assembly{key}", label, original.model_index)
-    if not transform.is_identity():
+    if streamed:
+        residues = PlacedResidues(residues, tuple(map(tuple, transform.mat.tolist())), tuple(transform.vec))
+    elif not transform.is_identity():
         rotation, translation = transform.mat.tolist(), transform.vec.tolist()
         residues = [dict(res, atoms=_TransformedAtoms(res["atoms"], rotation, translation)) for res in residues]
+    else:
+        residues = list(residues)
     return dict(chain, chain_id=label, chain_identity=identity.as_dict(), assembly_id=key, operator=name,
                 source_chain_id=chain["chain_id"], residues=residues,
                 unique_chain_id=identity.node_id(include_model=chain["unique_chain_id"] == original.node_id(include_model=True)))
+
+
+def _chain_operations(chain, by_label, use_labels):
+    # A transform may include several noncontiguous label asym IDs of one
+    # author chain. Preserve both the source residue order and operator order.
+    blocks = defaultdict(list)
+    for index, residue in enumerate(chain["residues"]):
+        label = residue.get("subchain") if use_labels else chain["chain_id"]
+        blocks[label].append((index, residue))
+    parts = defaultdict(list)
+    sizes = {k: sum(len(r["atoms"]) for _, r in block) for k, block in blocks.items()}
+    for label in blocks:
+        for signature in by_label.get(label, ()):
+            parts[signature].append(label)
+    for i, (signature, labels) in enumerate(parts.items(), 1):
+        # The last included residue supplies the operator name.
+        last = max(labels, key=lambda k: blocks[k][-1][0])
+        name, transform = by_label[last][signature]
+        size = sum(sizes[k] for k in labels)
+        selection = None if len(labels) == len(blocks) else tuple(labels)
+        yield i, name, transform, size, selection, blocks
 
 
 def build_assemblies(structure, parsed, policy, *, prepare=False):
@@ -271,6 +316,8 @@ def build_assemblies(structure, parsed, policy, *, prepare=False):
         models[chain["model_index"]].append(chain)
     extra = []
     atoms = candidates = copies = 0
+    subsets = {}
+    subset_atoms = 0
     reuse_original = False
     for key, origin, generators in definitions:
         if selected is not None and key not in selected:
@@ -300,21 +347,26 @@ def build_assemblies(structure, parsed, policy, *, prepare=False):
             reserved = {c["chain_id"] for c in model}
             count = 0
             for chain in model:
-                parts = defaultdict(list)
-                operations = {}
-                for residue in chain["residues"]:
-                    label = residue.get("subchain") if use_labels else chain["chain_id"]
-                    for signature, op in by_label.get(label, {}).items():
-                        parts[signature].append(residue)
-                        operations[signature] = op
-                        positions += len(residue["atoms"])
-                        if positions > MAX_EXPANDED_ATOMS:
-                            _limit()
-                for i, (signature, residues) in enumerate(parts.items(), 1):
-                    if len(residues) != len(chain["residues"]) and next(
-                            contact_positions(dict(chain, residues=residues)), None) is None:
-                        continue
-                    name, transform = operations[signature]
+                for i, name, transform, size, selection, blocks in _chain_operations(chain, by_label, use_labels):
+                    positions += size
+                    if positions > MAX_EXPANDED_ATOMS:
+                        _limit()
+                    residues = chain["residues"]
+                    if selection is not None:
+                        # The same exact selection can recur across definitions.
+                        part = id(chain), selection
+                        if part not in subsets:
+                            if subset_atoms + size > MAX_EAGER_ATOMS:
+                                _limit()
+                            chosen = [r for _, r in sorted(item for k in selection for item in blocks[k])]
+                            if next(contact_positions(dict(chain, residues=chosen)), None) is None:
+                                chosen = []
+                            else:
+                                subset_atoms += size
+                            subsets[part] = chosen
+                        residues = subsets[part]
+                        if not residues:
+                            continue
                     label = chain["chain_id"]
                     if i > 1:
                         label = f"{label}.{i}"
@@ -328,20 +380,29 @@ def build_assemblies(structure, parsed, policy, *, prepare=False):
                     if copies > MAX_COPIES:
                         _limit()
             candidates += count * (count - 1) // 2
-            if candidates > MAX_CANDIDATES:
-                _limit()
         if not plans:
             _invalid("Assembly has no usable chains in the selected models.")
         if independent:
             atoms += positions
             if atoms > MAX_EXPANDED_ATOMS:
                 _limit()
-            extra.extend(_copy_chain(*plan) for plan in plans)
+            extra.extend(plans)
         info["assemblies"].append({"id": key, "origin": origin, "independent": independent,
                                    "chains": list(dict.fromkeys(p[3] for p in plans))})
-    if reuse_original:
-        structure["_original_pair_budget"] = MAX_CANDIDATES - candidates
-    chains.extend(extra)
+    streamed = atoms > MAX_EAGER_ATOMS or candidates > MAX_CANDIDATES
+    if streamed:
+        # Count each actual source selection once, never infer equality from a sequence.
+        sources = {id(plan[1]): plan[1] for plan in extra}
+        source_atoms = sum(len(r["atoms"]) for residues in sources.values() for r in residues)
+        if source_atoms > MAX_EAGER_ATOMS:
+            _limit()
+    # Whole-chain subsets share the original measurement. If separate copies
+    # are present, check both groups together instead of reserving pairs twice.
+    if streamed or (reuse_original and extra):
+        structure["_spatial_pair_budget"] = MAX_CANDIDATES
+    elif reuse_original:
+        structure["_original_pair_budget"] = MAX_CANDIDATES
+    chains.extend(_copy_chain(*plan, streamed=streamed) for plan in extra)
 
 
 def select_coordinates(structure, config, *, include_alternatives=False):

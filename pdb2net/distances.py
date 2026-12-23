@@ -214,33 +214,31 @@ RADIUS_CA: float = float(config["distance_thresholds"]["ca_radius"])
 RADIUS_ALL_ATOMS: float = float(config["distance_thresholds"]["all_atoms_radius"])
 
 
-def _nearby_chains(model, views, radius, budget):
-    """Preserve input order and use O(chains) workspace, even for large assemblies."""
-    check_budget = budget is not None and len(model) * (len(model) - 1) // 2 > budget
-    if views is None or (len(model) < 64 and not check_budget):
-        yield from itertools.combinations(model, 2)
-        return
+def _spatial_rows(model, views, radius, *, tight):
+    """Report one row of possible partners at a time, in input order."""
     selected = [views[c["unique_chain_id"]] for c in model]
     # The largest scale gives a conservative guard for every pair in the group.
     outer = radius + 8 * math.ulp(max(radius, max(v.coordinate_scale for v in selected)))
-    mins = np.array([v.mins if v.tree is not None else (math.inf,) * 3 for v in selected])
-    maxes = np.array([v.maxes if v.tree is not None else (-math.inf,) * 3 for v in selected])
-    def candidates(i):
-        return ((mins[i] - maxes[i + 1:] <= outer) & (mins[i + 1:] - maxes[i] <= outer)).all(axis=1)
-
-    if check_budget:
-        # Count only spatial candidates, before measuring or exporting any pair.
-        for i in range(len(model)):
-            budget -= int(np.count_nonzero(candidates(i)))
-            if budget < 0:
-                raise InputValidationError("ASSEMBLY_LIMIT_EXCEEDED", "Too many spatially overlapping chain pairs.")
-    for i, left in enumerate(model):
-        for offset in np.flatnonzero(candidates(i)):
-            yield left, model[i + 1 + offset]
+    mins = np.array([v.mins if len(v.mins) else (math.inf,) * 3 for v in selected])
+    maxes = np.array([v.maxes if len(v.maxes) else (-math.inf,) * 3 for v in selected])
+    for i in range(len(model) - 1):
+        gap = np.maximum(mins[i] - maxes[i + 1:], mins[i + 1:] - maxes[i])
+        if tight:
+            # Minimum distance between the two boxes. Keep the guard strictly
+            # outside the contact decision, including for diagonal neighbours.
+            np.maximum(gap, 0., out=gap)
+            keep = np.einsum("ij,ij->i", gap, gap) <= outer * outer
+        else:
+            keep = (gap <= outer).all(axis=1)
+        yield i, keep
 
 
-def chain_pairs(chains, views=None, radius=None, original_pair_budget=None):
-    """Yield each pair of distinct author chains within one model once."""
+def _share_assembly(left, right):
+    return "_memberships" not in left or not left["_memberships"].isdisjoint(right["_memberships"])
+
+
+def chain_pairs(chains, views=None, radius=None, original_pair_budget=None, *, spatial_budget=None):
+    """Yield each pair of distinct author chains within one model and assembly once."""
     unique = {}
     for chain in chains:
         previous = unique.setdefault(chain["unique_chain_id"], chain)
@@ -249,12 +247,33 @@ def chain_pairs(chains, views=None, radius=None, original_pair_budget=None):
     models = {}
     for chain in unique.values():
         models.setdefault((chain.get("assembly_id"), chain.get("model_index", 1)), []).append(chain)
+    # Validate a shared budget before emitting any pair, even across models.
+    tight = spatial_budget is not None
+    for (assembly, _), model in models.items():
+        limit = spatial_budget if tight else (original_pair_budget if assembly is None else None)
+        if limit is None or views is None or (not tight and len(model) * (len(model) - 1) // 2 <= limit):
+            continue
+        for i, keep in _spatial_rows(model, views, radius, tight=tight):
+            # Shared original chains can belong to disjoint selections. Charge
+            # a pair only once and only when it can enter the measurement.
+            if assembly is None and "_memberships" in model[i]:
+                limit -= sum(_share_assembly(model[i], model[i + 1 + j]) for j in np.flatnonzero(keep))
+            else:
+                limit -= int(np.count_nonzero(keep))
+            if limit < 0:
+                raise InputValidationError("ASSEMBLY_LIMIT_EXCEEDED", "Too many spatially overlapping chain pairs.")
+        if tight:
+            spatial_budget = limit
     for (assembly, _), model in models.items():
         budget = original_pair_budget if assembly is None else None
-        for left, right in _nearby_chains(model, views, radius, budget):
-            if "_memberships" in left and left["_memberships"].isdisjoint(right["_memberships"]):
-                continue
-            if left["chain_id"] != right["chain_id"]:
+        check = budget is not None and len(model) * (len(model) - 1) // 2 > budget
+        if views is None or (len(model) < 64 and not check and spatial_budget is None):
+            pairs = itertools.combinations(model, 2)
+        else:
+            pairs = ((model[i], model[i + 1 + j]) for i, keep in _spatial_rows(
+                model, views, radius, tight=tight) for j in np.flatnonzero(keep))
+        for left, right in pairs:
+            if left["chain_id"] != right["chain_id"] and _share_assembly(left, right):
                 yield left, right
 
 
@@ -297,7 +316,8 @@ def measure_structure(structure):
     # and atoms outside the C-alpha prefilter, including non-finite coordinates.
     atoms, ca = contact_views(chains)
     results = []
-    for left, right in chain_pairs(chains, atoms, radius_all, structure.get("_original_pair_budget")):
+    for left, right in chain_pairs(chains, atoms, radius_all, structure.get("_original_pair_budget"),
+                                   spatial_budget=structure.get("_spatial_pair_budget")):
         kind = determine_interaction_type(left.get("molecule_type"), right.get("molecule_type"))
         if kind is None:
             continue

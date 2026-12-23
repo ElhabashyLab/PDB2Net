@@ -57,6 +57,13 @@ residues, so it complements rather than replaces the full-structure suite below.
 It compares metadata, ordered contact rows and complete raw-job outputs with
 the ordinary path. It covers quoted chain identifiers, multiple models, Gzip
 integrity, alternative positions, chain-pair budgets and transport of copies.
+
+`tests/test_streamed_assemblies.py` lowers the expansion threshold on small
+fixtures. It compares ordinary and on-demand processing for ordered contacts,
+source evidence, facts and raw/prepared exports. It also checks cutoff
+boundaries, shared subsets, independent copies, cache eviction and rejection
+before the first pair is measured when the spatial budget is exceeded.
+
 No large file download is required. Check larger inputs in disposable
 directories with headless output. Compare the same sources and settings,
 including every serialized candidate row and the profile ID. Report peak

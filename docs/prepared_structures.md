@@ -36,11 +36,12 @@ the earlier policies are incompatible and must not be relabelled as current.
 Adapters need a new matching store generation built from source structures before
 using the new Core with prepared inputs. Existing readers may finish with their
 old Core and store; preserve that pair until the replacement is validated.
-Memory optimizations preserve these serialized facts and their geometry
-profile. During preparation, sequence and length extraction precedes the
-release of per-chain residue records. Contact views retain the geometry and
-the atom labels required for the ordered contact stream. Distinct copies
-still contribute their own contacts.
+
+Processing large symmetry copies on demand preserves the geometry fingerprint,
+serialized facts and contact order. Preparation extracts sequences and lengths
+before releasing residue records. Each copy contributes its own contacts.
+A bounded search cache limits memory during measurement. The contact stream
+can still be large, so adapters must check their own storage and export limits.
 
 Facts schema 2 includes `coordinates` with original model numbers, the NMR
 flag, representative position, default assembly ID and assembly membership.

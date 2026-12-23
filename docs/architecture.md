@@ -74,14 +74,21 @@ Atypical layouts and files with anisotropic atom data use the ordinary parser.
 This path still needs the decompressed bytes, native structure and metadata in
 memory. A single very large chain can exceed the fragment target.
 
-Symmetry copies share source atoms and apply their stored transformation when
-read. The contact searches use separate coordinates per copy. Identical ordered
+Symmetry copies share source atoms. For ordinary inputs the pipeline builds
+search trees once per structure and reuses them for detailed contact export.
+For [large assemblies](network-semantics-decision.md#supplied-coordinates-and-model-policy)
+it computes a bounding box from each copy's transformed atom positions.
+Pairs whose boxes are too far apart can be skipped. The remaining pairs use
+the same atom-level distance checks as ordinary inputs.
+
+For large assemblies each contact pass caches up to 48 transformed trees
+with at most 250,000 positions in total. A larger tree is used temporarily.
+Reuse requires the same source selection, atom view and rigid transformation.
+Copies keep their own chain identities and contact rows. Identical ordered
 site labels, residue names, insertion codes and alternate labels can share
-group indices within a structure. Large chain groups use a conservative box
-test with linear workspace before the ordinary distance checks. The direct
-helpers `extract_coordinates` and `get_or_create_tree` read the current chain
-on each call. The pipeline builds its search trees once per structure and
-reuses them for detailed contact export.
+group indices within a structure. The direct helpers
+`extract_coordinates` and `get_or_create_tree` read the current chain on
+each call.
 
 Raw residue records remain available for annotation and length computation.
 Gemmi entity role and polymer type select protein/DNA/RNA contact residues;

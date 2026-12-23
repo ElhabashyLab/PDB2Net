@@ -8,7 +8,7 @@ published atomically instead of being accumulated in a DataFrame.
 from __future__ import annotations
 
 import csv
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import io
 import os
@@ -40,6 +40,10 @@ DETAILED_INTERACTION_FILENAME_SUFFIX = "_detailed_interactions"
 _WRITE_BUFFER_BYTES = 1024 * 1024
 
 
+class _TableLimit(InputValidationError):
+    """Only errors from the CSV budget can be treated as optional."""
+
+
 @dataclass
 class DetailedInteractionBudget:
     """Cumulative detailed-export budget shared by every structure in a run."""
@@ -49,13 +53,39 @@ class DetailedInteractionBudget:
     min_free_bytes: int | None = None
     rows: int = 0
     bytes: int = 0
+    skipped: list[dict] | None = None
+
+    @contextmanager
+    def table_group(self, label):
+        """Only optional tables may be omitted. One input's variants commit together."""
+        before = self.rows, self.bytes
+        try:
+            yield
+        except _TableLimit as exc:
+            if self.skipped is None:
+                raise
+            self.rows, self.bytes = before
+            self.skipped.append({"output_type": "detailed_interactions", "name": portable_artifact_stem(label),
+                                 "reason": exc.code.lower()})
+
+    def report_skips(self, generated, skipped, warnings):
+        if not self.skipped:
+            return
+        if not generated["network_files"] and not generated["interaction_csv_files"]:
+            raise InputValidationError(self.skipped[0]["reason"].upper(),
+                                       "The contact table exceeded the configured limit and no other output was produced.")
+        skipped.extend(self.skipped)
+        for item in self.skipped:
+            unit = "row" if item["reason"] == "detailed_interaction_row_limit_exceeded" else "byte"
+            warnings.append({"code": item["reason"].upper(), "output": item["name"],
+                             "message": f"Atom-contact CSV omitted for {item['name']} because of the job's {unit} limit."})
 
     def ensure_rows_available(self, additional_rows: int) -> None:
         """Fail before materializing a neighbour list that cannot fit."""
         if additional_rows < 0:
             raise ValueError("additional_rows must not be negative")
         if self.max_rows is not None and self.rows + additional_rows > self.max_rows:
-            raise InputValidationError(
+            raise _TableLimit(
                 "DETAILED_INTERACTION_ROW_LIMIT_EXCEEDED",
                 (
                     "Detailed interaction export exceeds the configured per-run "
@@ -69,7 +99,7 @@ class DetailedInteractionBudget:
             raise ValueError("Detailed interaction reservations must not be negative")
         self.ensure_rows_available(rows)
         if self.max_bytes is not None and self.bytes + serialized_bytes > self.max_bytes:
-            raise InputValidationError(
+            raise _TableLimit(
                 "DETAILED_INTERACTION_BYTE_LIMIT_EXCEEDED",
                 (
                     "Detailed interaction export exceeds the configured per-run "
@@ -235,13 +265,34 @@ def export_detailed_interactions(
                 yield (a, b, left.site[0], left.site[1], left.residue, left.atom_name,
                        right.site[0], right.site[1], right.residue, right.atom_name, distance)
 
+    variants = structure_data.get("variants") or [{"label": pdb_id, "id": None}]
     rows = measured_rows() if contact_rows is None else contact_rows
     # Route each candidate once, even when several assemblies share a contact.
-    with ExitStack() as stack:
+    # Do not repeat gigabytes of failed writes for each remaining input.
+    if active_budget.skipped and active_budget.skipped[-1]["reason"] == "detailed_interaction_byte_limit_exceeded":
+        active_budget.skipped.append(dict(active_budget.skipped[-1], name=portable_artifact_stem(pdb_id)))
+        return active_budget
+    with active_budget.table_group(pdb_id), ExitStack() as stack:
+        if active_budget.max_rows is not None:
+            total = 0
+            for (a, b), edge in accepted.items():
+                copies = 1
+                if len(variants) > 1:
+                    copies = len(chains_by_unique_id[a]["_memberships"] & chains_by_unique_id[b]["_memberships"])
+                total += edge.get("all_atoms_count", 0) * copies
+            active_budget.ensure_rows_available(total)
         writers = {}
-        for variant in structure_data.get("variants") or [{"label": pdb_id, "id": None}]:
+        for variant in variants:
             stem = portable_artifact_stem(variant["label"] + DETAILED_INTERACTION_FILENAME_SUFFIX)
             writers[variant["id"]] = stack.enter_context(_AtomicBoundedCsvWriter(output_root / f"{stem}.csv", active_budget))
+        if contact_rows is not None and active_budget.skipped is not None:
+            # Only a stream opened after header checks needs its remaining
+            # rows validated when a byte overflow would otherwise be optional.
+            def finish_validation(_type, error, _traceback):
+                if isinstance(error, _TableLimit):
+                    for _ in rows:
+                        pass
+            stack.push(finish_validation)
         single = next(iter(writers.values())) if len(writers) == 1 else None
         for row in rows:
             a, b = row[:2]

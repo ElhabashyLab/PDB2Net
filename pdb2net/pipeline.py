@@ -1158,6 +1158,16 @@ def _check_web_output_count(structures, used=0):
     return used
 
 
+def _detail_budget(limits, web_output_dir):
+    optional = web_output_dir and any(config["networks"][key] for key in NETWORK_OUTPUT_FIELDS)
+    return DetailedInteractionBudget(
+        max_rows=limits["max_detailed_interaction_rows"],
+        max_bytes=limits["max_detailed_interaction_bytes"],
+        min_free_bytes=limits["min_output_free_bytes"],
+        skipped=[] if optional else None,
+    )
+
+
 def _measure_and_export_contacts(structures, distances_dir, budget, timings):
     """Release each structure's trees before measuring the next one."""
     results = []
@@ -1535,11 +1545,7 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
         output_paths = create_run_output_paths(config["output_path"])
         limits = _resource_limits()
         detailed_interaction_budget = (
-            DetailedInteractionBudget(
-                max_rows=limits["max_detailed_interaction_rows"],
-                max_bytes=limits["max_detailed_interaction_bytes"],
-                min_free_bytes=limits["min_output_free_bytes"],
-            )
+            _detail_budget(limits, web_output_dir)
             if config.get("export_detailed_interactions", False)
             else None
         )
@@ -1725,6 +1731,8 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
         write_runtime_analysis(output_paths.log_file, timings.as_dict(), total_time)
         finished_at = datetime.now().isoformat(timespec="seconds")
         generated_outputs = collect_generated_outputs(output_paths)
+        if detailed_interaction_budget is not None:
+            detailed_interaction_budget.report_skips(generated_outputs, skipped_outputs, warnings)
         extra_counts = {
             "structures": len(combined_data),
             "chains": sum(len(structure.get("atom_data", [])) for structure in combined_data),

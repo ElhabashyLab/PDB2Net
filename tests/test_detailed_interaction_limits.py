@@ -63,6 +63,22 @@ def _interactions(pdb_id: str) -> list[dict]:
     ]
 
 
+@pytest.mark.parametrize("limit", [1, 2])
+def test_shared_pair_counts_once_per_assembly_before_writing(tmp_path, limit, monkeypatch):
+    structure = _structure("PAIR")
+    structure["variants"] = [{"id": key, "label": "PAIR_" + key} for key in ("1", "2")]
+    for chain in structure["atom_data"]:
+        chain["_memberships"] = {"1", "2"}
+    edges = [dict(_interactions("PAIR")[0], all_atoms_count=1)]
+    budget = DetailedInteractionBudget(max_rows=limit, skipped=[])
+    if limit == 1:
+        monkeypatch.setattr(detailed_results_exporter, "unique_contacts",
+                            lambda *a, **k: pytest.fail("contact enumeration started before preflight"))
+    export_detailed_interactions(structure, edges, str(tmp_path), budget=budget)
+    assert len(list(tmp_path.glob("*.csv"))) == budget.rows == (0 if limit == 1 else 2)
+    assert bool(budget.skipped) == (limit == 1)
+
+
 @pytest.mark.parametrize("policy", ["first", "all", "ALL", " all "])
 def test_csv_chain_labels_preserve_model_identity(tmp_path, monkeypatch, policy) -> None:
     from pdb2net.config_loader import config

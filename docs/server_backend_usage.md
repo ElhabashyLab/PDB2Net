@@ -65,6 +65,18 @@ Real web workers set finite values for
 `resource_limits.min_output_free_bytes` whenever detailed atom-interaction CSV
 export is offered. PDB2Net checks those cumulative limits while serializing and
 publishes each CSV only after the complete file has been written successfully.
+Before opening a table, Core checks the filtered contact counts against the
+remaining row budget. An interaction shared by several requested assemblies
+contributes once per matching table. Byte limits include headers.
+
+For web output with networks requested, a row or byte overflow omits the
+affected input's contact tables as a group. Completed tables and networks
+remain available. After a byte overflow no further tables are attempted.
+Check `skipped_outputs` for `output_type: detailed_interactions`, the input
+name and reason. Corresponding warnings identify the row or byte limit.
+Counts and file lists describe only completed files. A run with no remaining
+artifacts fails. CSV-only jobs, runs without web output, storage failures
+and data validation errors still fail on the original error path.
 Standalone defaults remain `null` so local scientific workflows choose their
 own appropriate budgets explicitly.
 
@@ -312,8 +324,9 @@ unknown-occupancy heavy-atom positions. Nonnumeric/nonfinite values and a model
 above the limit remain `INVALID_ATOM_OCCUPANCY` file exclusions. This is part of
 normal parsing, not an additional upload inspection or a configurable option.
 
-The public summary keeps both `INPUT_FILE_SKIPPED` and
-`NEGATIVE_OCCUPANCY_ATOMS_SKIPPED` outside the limit of 100 other warnings.
+The public summary keeps `INPUT_FILE_SKIPPED`,
+`NEGATIVE_OCCUPANCY_ATOMS_SKIPPED` and warnings for omitted contact
+tables outside the limit of 100 other warnings.
 
 | Outcome | CLI / Core summary | Adapter interpretation |
 | --- | --- | --- |

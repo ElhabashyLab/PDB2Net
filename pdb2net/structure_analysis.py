@@ -9,7 +9,7 @@ from . import __version__, pipeline
 from .config_loader import activate_config, config as active_config
 from .coordinates import matches_prepared_model, model_policy, select_coordinates
 from .contact_atoms import contact_views, count_contacts, unique_contacts
-from .detailed_results_exporter import DetailedInteractionBudget, export_detailed_interactions
+from .detailed_results_exporter import export_detailed_interactions
 from .distances import chain_pairs, select_interaction
 from .file_parser import input_file_signature, read_validated_structure_bytes
 from .input_contract import InputValidationError
@@ -94,6 +94,11 @@ def analyze_mixed(input_directory, structures, config, contact_sources=None,
     )
 
 
+def _validated_rows(payload, factory):
+    # Open a potentially large stream only after the output row preflight.
+    yield from validate_contacts(payload, factory())
+
+
 def _analyze_prepared_batch(payloads, materialized, output_paths, contact_sources, budget, timings, *, run_queries=None):
     before = time.monotonic()
     pipeline.process_molecule_info(materialized)
@@ -121,7 +126,7 @@ def _analyze_prepared_batch(payloads, materialized, output_paths, contact_source
             if not callable(factory):
                 raise InputValidationError("STRUCTURE_CONTACTS_MISSING", "Detailed analysis requires a contact stream for every structure.")
             export_detailed_interactions(structure, edges, output_paths.distances_dir, budget=budget,
-                                         contact_rows=validate_contacts(payload, factory()))
+                                         contact_rows=_validated_rows(payload, factory))
     return interactions
 
 
@@ -258,22 +263,22 @@ def analyze_prepared(structures, config, output_paths=None, contact_sources=None
         provenance = prepared_provenance(payloads, provenance)
         output_paths = output_paths or create_run_output_paths(active_config["output_path"])
         detailed = bool(active_config.get("export_detailed_interactions"))
-        budget = DetailedInteractionBudget(max_rows=limits["max_detailed_interaction_rows"],
-                                          max_bytes=limits["max_detailed_interaction_bytes"],
-                                          min_free_bytes=limits["min_output_free_bytes"])
+        budget = pipeline._detail_budget(limits, web_output_dir)
         interactions = _analyze_prepared_batch(payloads, materialized, output_paths, contact_sources, budget, timings)
         skipped = pipeline._export_network_outputs(materialized, interactions, active_config["networks"], output_paths, timings)
         warnings = pipeline._embedded_annotation_warnings(materialized) + [
             {"code": "COMBINED_GRAPH_LIMIT_EXCEEDED", "message": f"Skipped {item['name']} because configured graph limits were exceeded.", "output": item["name"]}
             for item in skipped
         ]
+        generated = collect_generated_outputs(output_paths)
+        budget.report_skips(generated, skipped, warnings)
         total = time.monotonic() - start
         write_runtime_analysis(output_paths.log_file, timings.as_dict(), total)
         write_run_manifest(
             output_paths.manifest_file, input_files=[s["file_path"] for s in materialized], output_paths=output_paths,
             config_snapshot=pipeline._config_snapshot(active_config["networks"]), status="success",
             started_at=started, finished_at=datetime.now().isoformat(timespec="seconds"), total_time=total,
-            generated_outputs=collect_generated_outputs(output_paths),
+            generated_outputs=generated,
             extra_counts={"structures": len(payloads), "chains": sum(len(s["atom_data"]) for s in materialized),
                           "interactions": len(interactions), "skipped_outputs": len(skipped)},
             annotations=pipeline._annotation_summary(materialized), references=pipeline._reference_summary(),

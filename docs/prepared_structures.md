@@ -131,8 +131,11 @@ and can point to its artifacts. Explicit user selection of all assemblies
 always produces separate outputs.
 
 For detailed output, `contact_sources` maps each canonical PDB ID to a
-zero-argument iterator factory. The full contact stream is validated, while
-only accepted interactions are exported with their fresh annotations. No
+zero-argument iterator factory. Core checks the accepted row count before
+opening the stream. It validates each opened stream to completion, including
+after a byte overflow on an optional web table. A table skipped in preflight
+requires no stream read. Only accepted interactions are exported with their
+fresh annotations. See the [output limits](server_backend_usage.md). No
 source parsing or coordinate access occurs. Network-only requests need no
 contact streams. Source warnings are retained in the generated report.
 

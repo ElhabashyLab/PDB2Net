@@ -9,7 +9,7 @@ import pytest
 from pdb2net import pipeline
 from pdb2net.config_loader import activate_config, config
 from pdb2net.input_contract import InputValidationError
-from pdb2net.structure_analysis import analyze_mixed, prepare_structure, reusable_upload
+from pdb2net.structure_analysis import analyze_mixed, analyze_prepared, prepare_structure, reusable_upload
 from pdb2net.structure_facts import prepared_provenance
 from scripts.compare_cx2_outputs import compare_directories
 
@@ -193,7 +193,7 @@ def test_all_reused_network_only_and_csv_only(tmp_path, settings, monkeypatch, d
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize('failure', ['budget', 'corrupt'])
+@pytest.mark.parametrize('failure', ['budget', 'corrupt', 'corrupt_after_byte_limit'])
 def test_prepared_failure_after_raw_export_publishes_only_diagnostics(tmp_path, settings, failure):
     inputs = tmp_path / 'inputs'
     inputs.mkdir()
@@ -201,8 +201,12 @@ def test_prepared_failure_after_raw_export_publishes_only_diagnostics(tmp_path, 
     rows = []
     facts = prepare_structure(DATA / '1bna.cif', contact_sink=rows.append)
     if failure == 'budget':
+        settings["networks"] = dict.fromkeys(settings["networks"], False)
+        settings["networks"]["unused"] = True
         settings['resource_limits']['max_detailed_interaction_rows'] = 2000
     else:
+        if failure == 'corrupt_after_byte_limit':
+            settings['resource_limits']['max_detailed_interaction_bytes'] = 120000
         rows = rows[:-1]
     with pytest.raises(InputValidationError):
         analyze_mixed(inputs, [facts], settings, {'pdb_00001bna': lambda: iter(rows)},
@@ -214,6 +218,56 @@ def test_prepared_failure_after_raw_export_publishes_only_diagnostics(tmp_path, 
     assert report['networks'] == report['interactions'] == []
     assert not list((tmp_path / 'web').rglob('*.csv'))
     assert not list((tmp_path / 'web').rglob('*.cx2'))
+
+
+@pytest.mark.integration
+def test_optional_csv_preflight_keeps_raw_table_and_both_networks(tmp_path, settings):
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    (inputs / "4hhb.pdb").write_bytes((DATA / "4hhb.pdb").read_bytes())
+    facts = prepare_structure(DATA / "1bna.cif")
+    settings["resource_limits"]["max_detailed_interaction_rows"] = 2000
+    settings["networks"] = {key: key == "chain_per_pdb" for key in settings["networks"]}
+    streams = {"pdb_00001bna": lambda: pytest.fail("unnecessary contact read")}
+    web = tmp_path / "web"
+    analyze_mixed(inputs, [facts], settings, streams, web_output_dir=str(web))
+    report = json.loads((web / "summary.json").read_text())
+    assert report["status"] == "success" and len(report["networks"]) == 2
+    assert report["interactions"] == ["interactions/4HHB_detailed_interactions.csv"]
+    assert report["resources"]["detailed_interactions"]["rows"] == 1814
+    assert report["skipped_outputs"] == [{"name": "1BNA", "output_type": "detailed_interactions",
+                                           "reason": "detailed_interaction_row_limit_exceeded"}]
+    assert any(w["code"] == "DETAILED_INTERACTION_ROW_LIMIT_EXCEEDED" and "1BNA" in w["message"]
+               for w in report["warnings"])
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("limit", ["rows", "bytes"])
+def test_optional_csv_keeps_network_for_raw_and_prepared_inputs(tmp_path, settings, prepared, limit):
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    path = inputs / "1bna.cif"
+    path.write_bytes((DATA / path.name).read_bytes())
+    settings["resource_limits"]["max_detailed_interaction_" + limit] = 100
+    settings["networks"] = {key: key == "chain_per_pdb" for key in settings["networks"]}
+    web = tmp_path / "web"
+    if prepared:
+        facts = prepare_structure(path)
+        analyze_prepared([facts], settings, contact_sources={"pdb_00001bna": lambda: pytest.fail("unnecessary contact read")},
+                         web_output_dir=str(web))
+    else:
+        activate_config(settings)
+        pipeline.run_pipeline(str(inputs), web_output_dir=str(web))
+    report = json.loads((web / "summary.json").read_text())
+    assert report["status"] == "success" and len(report["networks"]) == 1
+    assert report["counts"]["skipped_outputs"] == 1
+    assert report["interactions"] == [] and report["errors"] == []
+    assert not list((tmp_path / "results").rglob("*.csv"))
+    assert not list((tmp_path / "results").rglob("*.tmp"))
+    detail = report["resources"]["detailed_interactions"]
+    assert detail["rows"] == detail["bytes"] == 0
+    assert report["skipped_outputs"][0]["reason"] == f"detailed_interaction_{limit[:-1]}_limit_exceeded"
 
 
 @pytest.mark.integration

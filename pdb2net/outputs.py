@@ -348,7 +348,10 @@ def _public_diagnostics(entries: object) -> list[dict[str, Any]]:
             continue
         # Never silently truncate the per-file report. Keep the existing cap
         # for unrelated diagnostics; Web admission already bounds input count.
-        if entry.get("code") not in ("INPUT_FILE_SKIPPED", "NEGATIVE_OCCUPANCY_ATOMS_SKIPPED"):
+        if entry.get("code") not in (
+            "INPUT_FILE_SKIPPED", "NEGATIVE_OCCUPANCY_ATOMS_SKIPPED",
+            "DETAILED_INTERACTION_ROW_LIMIT_EXCEEDED", "DETAILED_INTERACTION_BYTE_LIMIT_EXCEEDED",
+        ):
             ordinary_count += 1
             if ordinary_count > 100:
                 continue

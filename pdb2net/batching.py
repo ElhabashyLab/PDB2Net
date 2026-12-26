@@ -229,8 +229,13 @@ def batch_run(
             target=_run_batch_process,
             args=(run_batch, batch_files, input_signatures),
         )
-        process.start()
-        process.join(timeout=timeout_seconds)
+        try:
+            process.start()
+            process.join(timeout=timeout_seconds)
+        except BaseException:
+            if process.pid is not None or not terminate_tree:
+                _stop_batch_process(process, terminate_tree=terminate_tree)
+            raise
 
         if process.is_alive():
             logger.error("Batch %s exceeded %s minutes. Terminating.", index, timeout_minutes)

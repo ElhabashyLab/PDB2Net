@@ -5,7 +5,7 @@ It uses **Gemmi** for structure parsing, **SciPy cKDTree** for distance-based in
 
 ## Features
 
-- Automatic parsing of `.pdb`, `.cif`, and `.mmCIF` structures, optionally gzip-compressed
+- Automatic parsing of PDB (`.pdb`, `.ent`) and mmCIF (`.cif`, `.mmcif`) structures, optionally gzip-compressed
 - Content-first structure identity with classic and Extended PDB IDs (`1abc` / `pdb_00001abc`)
 - Distance-based chain interaction detection  
 - Protein-level and chain-level networks  
@@ -112,7 +112,11 @@ Each CLI invocation builds a fresh merged configuration snapshot. `--config`
 selects the explicit-file layer without changing `PDB2NET_CONFIG_FILE` for a
 later invocation. Invalid types in validated configuration sections and invalid
 environment values fail before the scientific pipeline starts, with a concise
-configuration error.
+configuration error. Optional files may be absent. An existing configuration
+file must be readable and contain a valid JSON object. Use JSON booleans,
+positive integer worker counts or `"auto"`, and whole numbers for byte,
+row and graph limits. Environment variables still use their documented
+text forms.
 
 ### Core keys (by file)
 
@@ -193,18 +197,6 @@ You can override individual settings via ENV:
 | `PDB2NET_BLAST_DB`          | `blast_db_path`                               |
 | `PDB2NET_BLAST_CACHE_PATH`  | `blast_cache_path` (optional SQLite cache)    |
 | `PDB2NET_BLASTP`            | `blastp_executable`                           |
-| `PDB2NET_DIAMOND_ENABLED`   | `diamond.enabled` (`true/false/1/0/yes/no`)   |
-| `PDB2NET_DIAMOND`           | `diamond.executable`                          |
-| `PDB2NET_DIAMOND_UNIREF90_DB` | `diamond.uniref90_db_path`                  |
-| `PDB2NET_DIAMOND_THREADS`   | `diamond.threads`                             |
-| `PDB2NET_DIAMOND_ITERATE`   | `diamond.iterate` (`true/false/1/0/yes/no`)   |
-| `PDB2NET_DIAMOND_SENSITIVITY` | `diamond.sensitivity`                      |
-| `PDB2NET_DIAMOND_BLOCK_SIZE` | `diamond.block_size`                        |
-| `PDB2NET_DIAMOND_INDEX_CHUNKS` | `diamond.index_chunks`                    |
-| `PDB2NET_DIAMOND_MAX_TARGET_SEQS` | `diamond.max_target_seqs`              |
-| `PDB2NET_DIAMOND_BATCH_MAX_SEQUENCES` | `diamond.batch_max_sequences`      |
-| `PDB2NET_DIAMOND_BATCH_MAX_FASTA_BYTES` | `diamond.batch_max_fasta_bytes`  |
-| `PDB2NET_DIAMOND_TEMP_DIR`  | `diamond.temp_dir`                            |
 | `PDB2NET_OPEN_IN_CYTOSCAPE` | `open_in_cytoscape` (`true/false/1/0/yes/no`) |
 | `PDB2NET_EXPORT_DETAILED_INTERACTIONS` | `export_detailed_interactions` (`true/false/1/0/yes/no`) |
 | `PDB2NET_WORKERS_PARSING`   | `workers.parsing` (`auto` or int)             |
@@ -279,60 +271,22 @@ receive distinct labels such as `A.2`.
 
 Unresolved chains use BLASTP with `lineage_resolve`. Set `taxonomy_path` or
 `PDB2NET_TAXONOMY` to a [versioned NCBI lineage snapshot](docs/runtime-reference-decisions.md)
-to check native source compatibility. Without it, competing full matches remain
-ambiguous and partial hits still require 95% observed query identity.
-
-### Optional DIAMOND/UniRef90 fallback
-
-PDB2Net can optionally run DIAMOND against a local UniRef90 DIAMOND database
-after the normal Swiss-Prot BLAST fallback fails to find an accepted hit. This
-fallback is disabled by default and does not download or build UniRef90 itself.
-
-When enabled, configure:
-
-```json
-{
-  "diamond": {
-    "enabled": true,
-    "executable": "diamond",
-    "uniref90_db_path": "/path/to/uniref90.dmnd",
-    "max_target_seqs": 50,
-    "assign_uniprot_id": "never"
-  }
-}
-```
-
-DIAMOND/UniRef90 hits are recorded with `annotation_source`,
-`matched_database`, `matched_id`, `representative_accession`, and
-`annotation_confidence`. By default they do not populate `uniprot_id`, keeping
-cross-PDB UniProt identity bridges limited to higher-confidence annotation
-sources unless you explicitly set `assign_uniprot_id` to `high_confidence` or
-`always`.
-
-In JSON configuration, `diamond.enabled` must be the Boolean `true` or `false`;
-quoted strings such as `"false"` are rejected as configuration errors. Validation
-uses the final merged value, so valid higher-priority file or environment
-overrides retain their usual precedence.
-
-For a small format-compatible integration check, the test suite includes an
-original-style UniRef90 FASTA fixture at
-`tests/fixtures/uniref90/mini_uniref90.fasta`. If DIAMOND is installed, this
-test builds a temporary real `.dmnd` database and searches it end to end:
-
-```bash
-.venv/bin/python -m pytest -q \
-  tests/test_uniprot_matching.py::test_real_diamond_search_against_original_format_mini_uniref90
-```
-
-The generated database stays in pytest's temporary directory. The fixture is
-only for validating database construction, command invocation, output parsing,
-and fallback behavior; it is not scientifically representative and must not be
-used as a production UniRef90 database.
+to check native source compatibility. For equally ranked partial matches,
+exactly one top candidate must have a compatible origin and every tied rival
+must have a known incompatible origin. Otherwise the chain stays unassigned.
+Partial hits still require 95% observed query identity. A chain
+without an accepted match keeps its contacts in the chain network and has no
+UniProt ID for the protein projection.
 
 ## Run the Tool
 
+The local CLI accepts `.pdb`, `.ent`, `.cif`, and `.mmcif` files, each with
+an optional `.gz` suffix. Extensions are case-insensitive. Web and MCP uploads
+use the six [server-facing formats](docs/server_backend_usage.md#capability-and-compatibility-probe)
+and exclude `.ent` and `.ent.gz`.
+
 Once all dependencies and reference files are configured, run PDB2Net headlessly
-with explicit input and output folders:
+with explicit input and output folders.
 
 ```bash
 python3 -m pdb2net run \
@@ -360,6 +314,7 @@ The legacy batch runner continues with later batches after a child failure or
 timeout. It exits with status 1 for failed/timed-out batches or files skipped by
 its size/stat checks. Known content exclusions inside an otherwise successful
 child run are reported in that run's summaries and do not change its exit code.
+Interrupting the runner stops its current batch before returning control.
 Inspect `INPUT_FILE_SKIPPED` warnings when the full submitted dataset is required.
 
 - Output goes to a **timestamped** subfolder in `output_path`, e.g.:
@@ -367,10 +322,12 @@ Inspect `INPUT_FILE_SKIPPED` warnings when the full submitted dataset is require
   PDB2Net creates a distinct suffixed directory such as
   `2025-10-20_18-32-45_2/`.
 
-For backend-style jobs, add `--web-output-dir` to collect stable
-user-facing outputs:
+For backend-style jobs, add `--web-output-dir` to collect stable user-facing
+outputs. This requires a nonempty `reference_manifest_id`. Replace the
+example value with the ID of your [reference generation](docs/runtime-reference-decisions.md).
 
 ```bash
+PDB2NET_REFERENCE_MANIFEST_ID=example-refs-v1-blastp-2.16.0 \
 python3 -m pdb2net run \
   --input-dir /path/to/job/inputs \
   --output-dir /path/to/job/work \
@@ -379,8 +336,9 @@ python3 -m pdb2net run \
 ```
 
 The `--web-output-dir` path must either not exist or be an empty regular
-directory. PDB2Net reserves it before processing and rejects non-empty targets;
-use a fresh path for every run.
+directory. Choose separate roots for internal and web outputs. Neither may
+contain the other. PDB2Net reserves the public destination before processing.
+If publication is interrupted, check the run status before using any output.
 
 See [`docs/server_backend_usage.md`](docs/server_backend_usage.md) for the
 worker-facing output contract.
@@ -393,10 +351,21 @@ document. `tooltip_fields` controls which of `uniprot`, `pfam`, `cath`, and
 default; the other categories are opt-in. Ambiguous embedded UniProt mappings
 remain explicitly unassigned instead of being guessed.
 
+mmCIF field names are case-insensitive. Chain and operator IDs retain their
+case. An embedded segment needs its required identifiers, an unambiguous
+author chain and a consistent entity. Missing or contradictory evidence
+produces an `INVALID_EMBEDDED_SIFTS_SEGMENT` warning and cannot supply a
+direct assignment. `PARTIAL_SIFTS_MAPPING` flags a known gap in a selected
+mapping. Protein edges count contacts across whole chains. Some or all
+contacts may fall outside the mapped segment.
+
 Valid structure files may have arbitrary filenames: an identifier in the file
 content takes precedence. Renaming a file does not require editing its internal
 IDs. Conflicting IDs inside the document are rejected, as are duplicate
-structure identities supplied in the same run.
+structure identities supplied in the same run. Short and extended PDB IDs
+are compared in canonical form. The data block, entry and structure IDs
+and the PDB row of `_database_2` must agree. Superseded IDs and references
+to other databases are separate.
 
 Single-chain AlphaFold DB structures are also supported as raw PDB/mmCIF input.
 An AlphaFold-style filename or retained internal AlphaFold identity can provide
@@ -415,10 +384,10 @@ inter-chain contacts, even if its protein assignment is well established.
 Direct AlphaFold assignment respects the resolved content identity, existing
 SIFTS assignments and explicit mapping ambiguity. A conflicting AlphaFold-style
 filename cannot reclassify a nucleic-acid chain or replace another content
-identity. For PDB files, a valid UniProt DBREF for the selected chain that
-contradicts the filename blocks direct assignment. A warning records the
-conflict. DBREF alone cannot assign an ID. Unresolved protein chains continue
-through sequence-search fallback.
+identity. A partial filename match, conflicting UniProt DBREF segments
+or inconsistent ModelCIF target identifiers prevent a direct assignment.
+A warning records the conflict. DBREF alone cannot assign an ID.
+Unresolved eligible protein chains continue through sequence-search fallback.
 
 Fallback sequence extraction and residue-based molecule typing use observed
 polymer residues, using the roles already assigned by Gemmi. Waters and
@@ -433,12 +402,19 @@ annotations keep their precedence. Conflicting or incomplete polymer types do
 not resolve an otherwise unknown type. Queries rejected by the X-fraction limit
 do not require BLAST executables or databases merely to complete a raw run.
 
-Displayed `aa_len`/`nt_len` count the observed residue records by their polymer
-role and type. Modified or unknown protein/DNA/RNA polymer residues count;
-nonpolymers do not, even when named like an amino acid. These lengths do not
-apply contact-occupancy filters or infer missing sequence regions. Atom
-alternatives do not multiply the count. Callers without usable polymer metadata
-retain the legacy name-based interpretation.
+Displayed `aa_len` and `nt_len` count observed polymer positions, including
+modified and unknown residues. The search sequence also uses one letter per
+observed position. Multiple identities at a site are compared after
+normalization. MET and MSE give one `M`, while SER and PRO give one `X`
+and an `AMBIGUOUS_POLYMER_POSITIONS` warning in the summary.
+For example, [1CBN](https://www.rcsb.org/structure/1CBN) has 46 positions
+with alternatives at 22 and 25. Its search sequence has 46 letters, including
+two `X` characters. These count toward the existing sequence-quality limit.
+
+The [position rules](docs/contact-semantics-decision.md#observed-polymer-positions)
+preserve insertion codes, omit unobserved gaps and keep every eligible atom
+alternative for contacts. Lengths are independent of contact occupancy.
+Name-only inputs retain their previous counting rules.
 
 Contact calculations use only heavy atoms of protein/DNA/RNA polymer residues,
 including the actual atoms of modified residues. Water, separate glycans, lipids,
@@ -455,6 +431,12 @@ residue sites; an altloc label or alternative residue name does not multiply a
 site. These are possible geometric contacts, not binding probabilities or proof
 that all contacts coexist in one conformation.
 
+For mmCIF and NextGen files, the chemical name `_atom_site.label_atom_id`
+determines which atoms count as Cα. CSVs retain the author's atom names.
+If a chemical name is missing, PDB2Net uses the available author name and
+reports `MMCIF_ATOM_LABEL_FALLBACK` once for that file. Classic PDB files
+use their single atom name.
+
 The existing cutoffs remain: protein pairs need at least ten Cα site pairs at
 ≤12 Å and one heavy-atom site pair at ≤5 Å; pairs involving DNA/RNA need at least
 one heavy-atom site pair at ≤5 Å. The default uses the unique declared NMR
@@ -466,6 +448,12 @@ A supported chain without eligible heavy contact atoms is omitted with
 `CHAIN_WITHOUT_CONTACT_ATOMS` in the run reports. A chain with atoms and zero
 contacts remains valid. Invalid contact occupancy or ambiguous atom identity
 is a file-content error; missing occupancy alone is not an error.
+
+Every eligible atom in a selected model needs finite X, Y and Z coordinates.
+Zero and negative coordinates are valid. A blank field or a partial number
+such as `4.000a` can otherwise create a spurious contact. PDB2Net skips the
+affected file with cause `INVALID_ATOM_COORDINATES` and continues with usable
+inputs. See the [coordinate checks](docs/contact-semantics-decision.md#coordinate-validity).
 
 Raw-file runs continue past known file-content failures (including structures
 with no supported chains). Each omitted file is reported as `INPUT_FILE_SKIPPED`
@@ -494,7 +482,7 @@ Set positive whole seconds in the existing config layers or through
 `PDB2NET_SEQUENCE_SEARCH_TIMEOUT_SECONDS`; the ENV value `null` disables it,
 and an unset/empty ENV variable does not override config. Zero, negative values,
 Booleans and fractional seconds are invalid. The limit applies to each BLASTP
-or DIAMOND process, including a separate budget for a BLAST format-compatibility
+process, including a separate budget for a BLAST format-compatibility
 retry. It is not a total-job limit and does not cover the separate makeblastdb
 helper. Time to stop/reap a process is additional; OS-level process creation
 cannot always be interrupted.
@@ -503,8 +491,8 @@ On timeout, pending search chunks do not start and active direct search processe
 are stopped, given a shared grace period of at most five seconds, then killed
 if necessary and reaped before query files are removed. Search processes remain
 in the caller's process group. Arbitrary wrappers that detach their own process
-trees are outside this guarantee. A timeout fails the run; it is neither a
-negative search result nor a reason for DIAMOND fallback. Scientific cache/store
+trees are outside this guarantee. A timeout fails the run without creating a
+negative search result. Scientific cache/store
 profiles are unchanged by this runtime setting.
 
 Ctrl+C during sequence searching triggers the same cleanup. The library then
@@ -635,9 +623,8 @@ include these settings in your JSON file.
 
 Use `["csv", "graphml"]` to skip CX2 in a standalone run. The two network
 tables share numeric node IDs with CX2. Join `source` and `target` to `id`.
-An isolated node still has its own row. CSV prefixes formula-like text with an
-apostrophe for spreadsheets. GraphML preserves the original strings, typed
-attributes and layout coordinates, with IDs such as `n0` and `e0`.
+An isolated node still has its own row. GraphML preserves the original strings,
+typed attributes and layout coordinates, with IDs such as `n0` and `e0`.
 Both keep the interaction type and `all_atoms_count`, including zero-weight
 identity links. Atom-contact export is independent of the network formats.
 
@@ -652,6 +639,33 @@ identity links. Atom-contact export is independent of the network formats.
 | `*_detailed_interactions.csv` | Per-atom residue/atom distance pairs (if `export_detailed_interactions: true`) |
 | `error_in_batch_log/`                     | Batch/runtime logs                                                             |
 
+### Reading CSV files
+
+Import the original UTF-8 CSV in Excel or LibreOffice with a comma delimiter,
+double quotes as text delimiters and **Text** as the type for identifier
+columns. Keep the original file for automated use. Saving a spreadsheet as CSV
+again can change identifiers or remove the leading apostrophe.
+
+Network and contact tables prefix text with one apostrophe when it begins
+with an apostrophe, tab, carriage return or line feed. The same rule applies
+when the first character after any Unicode whitespace or byte order marks is
+`=`, `+`, `-`, `@` or one of their fullwidth forms `＝`, `＋`, `－`, `＠`.
+Thus `+A` becomes `'+A` and `'+A` becomes `''+A`.
+Numeric distances, counts and coordinates stay numeric. CX2 and GraphML
+retain the original text.
+
+For automated import, parse the CSV first, including quoted line breaks.
+Remove exactly one leading apostrophe if present in each text field
+(`value.removeprefix("'")` in Python). This also recovers negative residue
+labels such as `-1:U` from `'-1:U`.
+
+The eleven contact columns are unchanged. In `Residue_A` and `Residue_B`,
+`12:U` identifies residue 12 and `1[2]:U` identifies residue 1 with insertion
+code `2`. A single ASCII letter attaches directly, as in `12A:GLY`. All other
+nonempty codes go in square brackets. Inside the brackets only, a backslash
+escapes each literal `\`, `[` or `]`. Read the colon after the number and
+optional code as the start of the residue name. Re-export older ambiguous
+tables from the structures or saved contacts to recover these distinctions.
 
 ## Network types
 

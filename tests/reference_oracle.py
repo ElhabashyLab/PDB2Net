@@ -17,6 +17,10 @@ import numpy as np
 
 
 DATASET = Path(__file__).parent / "fixtures/core_reference"
+CONTACT_CSV_COLUMNS = (
+    "PDB_ID", "Chain_A", "Residue_A", "Atom_A", "Chain_B", "Residue_B", "Atom_B",
+    "Distance", "UniProt_A", "UniProt_B", "Interaction_Type",
+)
 AA = dict(zip("ALA ARG ASN ASP CYS GLN GLU GLY HIS ILE LEU LYS MET PHE PRO SER THR TRP TYR VAL SEC PYL".split(),
               "ARNDCQEGHILKMFPSTWYVUO"))
 PARENTS = {"MSE": "MET", "TPO": "THR", "PTR": "TYR", "SEP": "SER", "CSO": "CYS", "HYP": "PRO"}

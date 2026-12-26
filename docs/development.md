@@ -57,6 +57,11 @@ residues, so it complements rather than replaces the full-structure suite below.
 It compares metadata, ordered contact rows and complete raw-job outputs with
 the ordinary path. It covers quoted chain identifiers, multiple models, Gzip
 integrity, alternative positions, chain-pair budgets and transport of copies.
+Coordinate regressions cover all three axes and missing mmCIF columns in both
+parsers. `tests/test_atom_metadata.py` checks PDB fixed fields, numeric
+prefixes, zero and negative coordinates, excluded atoms and model selection.
+`tests/test_input_exclusions.py` verifies that the CLI reports the affected
+file and retains the good subset or fails if all inputs are unusable.
 
 `tests/test_streamed_assemblies.py` lowers the expansion threshold on small
 fixtures. It compares ordinary and on-demand processing for ordered contacts,
@@ -90,6 +95,14 @@ To compare with an existing frozen confirmation benchmark, run
 `.venv/bin/python -m scripts.verify_lineage /path/to/benchmark`. It reads the
 stage 3 taxonomy and stage 4 cohort, checks the dataset and raw-hit hashes,
 and compares all decisions in both source scenarios, including abstentions.
+Use the expected results for the policy under test. By default the checker
+reads `stage4/results/confirmation/`. If those tables describe an older
+policy, pass `--expected-dir /path/to/independent-expectations` with the
+separately frozen `decisions_all.tsv` and `precision.tsv` for the same cohort.
+The query data, search results and taxonomy still come from the benchmark.
+Each query needs exactly one decision per scenario. The precision table
+must contain exactly one score for each of `natural` and `source_missing`
+for the selected variant. Missing, extra and duplicate rows fail the replay.
 It uses the frozen scoring labels only after selection. This is a replay of
 existing evidence. It does not launch BLASTP, download data or change the benchmark.
 
@@ -118,8 +131,8 @@ Run the marked integration cases with
 `.venv/bin/python -m pytest -m integration -q -ra`. They include tests outside
 `tests/integration/`. For a smaller selection, use `-m "not integration"`.
 Some of these tests still read frozen real structures. Full search checks
-require local `blastp` and `makeblastdb`. Missing tools fail those checks. CI installs both, plus DIAMOND for the
-existing separate mini-UniRef90 check, under Python 3.11 and 3.12.
+require local `blastp` and `makeblastdb`. Missing tools fail those checks. CI installs both
+under Python 3.11 and 3.12.
 
 The [fixture README](../tests/fixtures/core_reference/README.md) lists every
 file, its purpose, reference selection and scientific expectations. The dataset
@@ -152,7 +165,10 @@ and mismatching hashes fail; these options do not accept arbitrary new reference
 snapshots under old scientific expectations.
 
 The existing real suite checks parsing, annotation, all four network views,
-CSV, model separation, batching and raw/read-only-store output. Fixed structure
+CSV, model separation, batching and raw/read-only-store output. It rejects
+duplicate contacts for the same chain pair within a model. Export tests check
+the eleven contact columns, one complete row with both UniProt IDs and the
+CX2 success status against expectations independent of the exporters. Fixed structure
 and network expectations are independently derived from source records and
 blocked Euclidean calculations in `tests/reference_oracle.py`, without Core's
 atom selectors or KD-trees. Reproduce candidates outside the accepted directory:
@@ -170,6 +186,11 @@ case verifies these lengths in compact facts and coordinate-free output as well.
 `tests/test_polymer_lengths.py` checks raw/compact export consistency, modified
 and unknown polymers, excluded nonpolymers and legacy name-only calls. Length
 counting does not apply atom-occupancy or contact filters.
+
+`tests/test_polymer_annotation.py` checks alternative identities in PDB and
+mmCIF, reordered mmCIF rows, missing positions, insertion codes, conflicting
+numbering and repeated copies of a partial polymer. The expected query merges
+MSE and MET, uses one `X` per conflicting site and retains all contact atoms.
 
 The independent pairwise distance oracle runs in the normal test suite without
 external fixtures. It checks inclusive cutoffs, atom ordering, translation, and
@@ -190,21 +211,34 @@ metadata identity, modified polymer atoms, excluded nonpolymers, all-alternative
 site unions, insertion codes and residue alternatives, minimum-distance CSV
 witnesses, inclusive thresholds, the Cα minimum and row-budget prechecks.
 `tests/test_contact_atoms.py` contains the small contact oracles;
-`tests/test_atom_metadata.py` tests source metadata independently of selection.
+`tests/test_atom_metadata.py` checks occupancy and both directions of a
+chemical and author atom-name disagreement. A modified copy of 1TUP must
+retain 239 and 132 Cα pairs for A–B and B–C, all nine chain edges and 2,041
+CSV rows. Raw and prepared paths retain the author labels and the same
+missing-label warning. The large-file tests cover separate models, fragments
+and a renamed NextGen excerpt.
 Prepared-input tests retain independent alternative-position, insertion and
 occupancy witnesses through serialization and CSV. Geometry profiles reject
 incompatible facts while remaining independent of annotation references.
-Boundary regressions include translated decimal 3–4–5 pairs, 12 Å pairs,
-just-inside/outside positions, artificial KD-tree search bounds, alternatives
-and row-budget checks. Prepared tests retain the corrected boundary contact
+Boundary regressions include translated and rotated decimal 3–4–5 pairs,
+12 Å pairs, just-inside/outside positions, composed operators, cancellation
+of large offsets, artificial KD-tree search bounds, alternatives and row-budget
+checks on repeated copies. The protein regression keeps the tenth Cα pair,
+the network edge and the same CSV after a shared translation.
+Prepared tests retain the corrected boundary contact
 through serialization and reject earlier contact/sequence profiles. Rare-residue
 tests verify SEC/PYL identity in parsed CIF and source-free prepared PDB facts.
-Multi-HSP tests permute rows and check the direction of the E-value preference;
-the search-cache test verifies rejection of earlier-policy negative hits.
+Multi-HSP tests permute rows and check the direction of the E-value preference.
+The search-cache test verifies rejection of earlier-policy hits and misses.
 Combined-protein CX2 tests exclude an isolated same-accession chain's name and
 annotation evidence from component metadata while preserving per-structure data.
-The nine paired-format examples in `docs/examples/q01_contact_examples.py`
-also compare the implemented union rule with hand-counted alternatives.
+`tests/test_documentation_examples.py` runs all three self-checking scripts in
+separate processes. The nine paired-format [contact examples](examples/q01_contact_examples.py)
+compare the implemented union rule with hand-counted alternatives. The
+[network examples](examples/q02_network_examples.py) check the transformations
+of a synthetic dimer in PDB and mmCIF and explicitly select the supplied
+single chain. The [reference probe](examples/reference_generation_probe.py)
+compares cached mappings with a fresh process using tiny temporary references.
 
 Q02 tests exercise real validated CX2 for all four network views, with manually
 specified aggregation inputs: same/different/missing UniProt IDs, DNA/RNA,
@@ -243,7 +277,7 @@ must not affect store/search fingerprints. Real signal/shebang probes are POSIX
 tests; no Windows/macOS cancellation validation is implied by a Linux run.
 
 Native Windows runs use the same suite (`.venv\Scripts\python.exe -m pytest -q -ra`)
-with Windows BLAST+ and, for the optional real search test, DIAMOND on `PATH`.
+with Windows BLAST+ on `PATH`.
 The five symlink tests skip only if Windows denies creation with error 1314;
 they still run when that privilege is available. The separate POSIX-only tests
 retain their explicit platform skips. No administrator rights are needed for
@@ -300,8 +334,7 @@ The check reports:
 
 - Python version
 - required Python packages
-- optional external commands such as `blastp`, `makeblastdb`, `diamond`, and
-  `cytoscape`
+- external commands such as `blastp`, `makeblastdb` and `cytoscape`
 - whether configured local inputs, required references, and output storage are
   usable
 
@@ -309,7 +342,7 @@ The check uses the same configuration loader and layer order as the CLI. It
 returns a non-zero status for invalid configuration, unsupported Python,
 missing or broken required imports, unusable configured inputs or output
 storage, missing required reference files, and unavailable explicitly enabled
-live Cytoscape support. Missing BLAST/DIAMOND fallback tools or databases and a
+live Cytoscape support. Missing BLAST search tools or databases and a
 missing `makeblastdb` builder are reported as non-fatal readiness warnings
 because inputs resolved through direct or SIFTS annotation do not use those
 fallbacks.
@@ -357,7 +390,7 @@ Expected result:
 
 The full pipeline needs:
 
-- a folder with `.pdb`, `.cif`, or `.mmcif` inputs, optionally gzip-compressed
+- a folder with `.pdb`, `.ent`, `.cif`, or `.mmcif` inputs, optionally gzip-compressed
 - `pdb_seqres.txt`
 - `pdb_chain_uniprot.tsv`
 - `uniprot_sprot.fasta`
@@ -373,6 +406,11 @@ python3 -m pdb2net.main
 The legacy runner continues after individual batch failures and timeouts so it
 can process the remaining inputs. Its final exit status is non-zero whenever
 any batch fails, times out, or an eligible input is skipped.
+An interrupted wait also triggers bounded cleanup of the current batch.
+On POSIX the process group belongs to that batch. The runtime tests for
+interrupts need a foreground shell that delivers SIGINT. The POSIX timeout
+test waits for a grandchild to record its PID, then checks the termination
+signal and verifies that the process is gone.
 
 Do not run full batch jobs on large datasets during routine development. Use tiny fixtures or a small local input folder first.
 
@@ -383,11 +421,12 @@ selected chain labels, including distinct assembly copies such as `A.2`. With
 `"all"` or an explicit numbered position, they contain the model-qualified IDs
 used by the chain networks, for example `1ABC:model2:A`.
 
-`Residue_A` and `Residue_B` retain the author residue number and any insertion
-code before the residue name: for example `10:ALA` and `10A:ALA` identify
-different residues. Negative and zero author numbers are retained. Rows without
-an insertion code keep their existing labels, and the CSV columns are unchanged.
-This preserves residue identity without changing atom selection or distances.
+The [CSV format](../README.md#reading-csv-files) distinguishes `12:U`,
+`1[2]:U` and `12A:U` using the existing residue fields. Apply the same text
+escaping as for network tables after forming each label. For example, the
+CSV stores negative residue `-1:GLY` as `'-1:GLY`. Count the final UTF-8
+bytes including quoting, embedded line breaks and the LF record separator
+against the detailed export budget.
 
 ## Goldstandard CX2 Regression Check
 
@@ -428,6 +467,9 @@ number of compared files against the intended dataset as part of acceptance.
 The comparison checks explicit biological node attributes, including polymer
 lengths, molecule names/types, UniProt assignments, annotation source/confidence,
 embedded mapping status, `annotation_*` fields, and structure/chain provenance.
+It also compares assembly ID, original chain and operator, Swiss-Prot decision,
+lineage check, alignment identity, query coverage, search E-value and reason
+for an unassigned chain. Small E-values retain their full numeric precision.
 Changed or one-sided missing values fail, even when a tooltip still contains the
 old value. Contact counts and other supported scientific edge values are also
 compared. Duplicate numeric or semantic identities and missing edge endpoints

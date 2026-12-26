@@ -7,6 +7,7 @@ import re
 
 import gemmi
 
+from .atom_metadata import cif_category
 from .input_contract import InputValidationError
 
 
@@ -27,24 +28,19 @@ def _taxid(value):
 
 
 def mmcif_native_taxids(block):
-    # Gemmi preserves field spelling. CIF tag names are case-insensitive,
-    # while the entity and author-chain values must retain their exact case.
-    def fields(category):
-        return {name.lower(): values for name, values in block.get_mmcif_category(category).items()}
-
     taxa = defaultdict(set)
     for category, key in (
         ("_entity_src_gen.", "pdbx_gene_src_ncbi_taxonomy_id"),
         ("_entity_src_nat.", "pdbx_ncbi_taxonomy_id"),
         ("_pdbx_entity_src_syn.", "ncbi_taxonomy_id"),
     ):
-        source = fields(category)
+        source = cif_category(block, category)
         values = source.get(key)
         for index, entity in enumerate(source.get("entity_id", ())):
             if entity:
                 # One missing or ambiguous segment makes a composite source unknown.
                 taxa[entity].add(_taxid(values[index]) if values else None)
-    poly = fields("_entity_poly.")
+    poly = cif_category(block, "_entity_poly.")
     entities = defaultdict(set)
     for entity, strands in zip(poly.get("entity_id", ()), poly.get("pdbx_strand_id", ())):
         for chain in str(strands or "").split(","):
@@ -72,11 +68,9 @@ def pdb_native_taxids(text):
             elif name == "COMPND" and key == "CHAIN":
                 for chain in value.split(","):
                     entities[chain.strip()].add(entity)
-            elif name == "SOURCE" and entity:
-                if key == "ORGANISM_TAXID":
-                    taxa[entity].update(_taxid(part) for part in value.split(","))
-                elif key == "SYNTHETIC" and value.upper() == "YES":
-                    taxa[entity].add(None)
+            elif name == "SOURCE" and entity and key == "ORGANISM_TAXID":
+                # SYNTHETIC describes production. The sequence can still have an explicit origin.
+                taxa[entity].update(_taxid(part) for part in value.split(","))
     return _unique_chains(entities, taxa)
 
 

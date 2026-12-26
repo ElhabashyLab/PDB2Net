@@ -120,10 +120,21 @@ def test_backend_format_retry_preserves_a_full_alignment(tmp_path, monkeypatch):
     assert result.status == "hit" and result.hit.accession == "P12345" and result.hit.qcov == 1.0
 
 
+def test_backend_format_retry_requires_fresh_output(monkeypatch):
+    def run(_self, command, *, tool):
+        if "qcovs" in command[command.index("-outfmt") + 1]:
+            Path(command[command.index("-out") + 1]).write_bytes(b"")
+            return subprocess.CompletedProcess(command, 1, "", "qcovs unsupported")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(matcher.SearchProcesses, "run", run)
+    with pytest.raises(matcher.SequenceSearchError, match="did not create its output"):
+        matcher.run_blast_search("A" * 40)
+
+
 @pytest.mark.parametrize(("known", "maximum", "eligible"), [(3, .2, False), (4, .2, True), (3, .5, True)])
 def test_preflight_and_search_agree_at_the_configured_x_limit(tmp_path, monkeypatch, known, maximum, eligible):
     monkeypatch.setitem(matcher.config, "blast", {"max_x_fraction": maximum})
-    monkeypatch.setitem(matcher.config, "diamond", {"enabled": False})
     monkeypatch.setitem(matcher.config, "blastp_executable", str(tmp_path / "missing"))
     monkeypatch.setattr(matcher, "_CACHE_ENABLED", False)
     queries = []
@@ -154,7 +165,6 @@ def test_batch_groups_by_full_query_even_when_storage_keys_are_ambiguous(monkeyp
         {"chain_id": name, "molecule_type": "Protein", "structure_sequence": seq}
         for name, seq in zip("ABC", (first, second, first))
     ]
-    monkeypatch.setitem(matcher.config, "diamond", {"enabled": False})
     monkeypatch.setattr(matcher, "_seq_cache_key", lambda _seq: "ambiguous")
     monkeypatch.setattr(matcher, "_cache_get", lambda *_: pytest.fail("Ambiguous cache read"))
     monkeypatch.setattr(matcher, "_cache_put", lambda *_: pytest.fail("Ambiguous cache write"))
@@ -175,7 +185,6 @@ def test_persistent_hit_checked_against_queries_in_earlier_batches(monkeypatch):
     first, second = "A" * 40, "A" * 39 + "V"
     cache = {"ambiguous": matcher._no_hit_outcome()}
     seen, searches = {}, []
-    monkeypatch.setitem(matcher.config, "diamond", {"enabled": False})
     monkeypatch.setattr(matcher, "_CACHE_ENABLED", True)
     monkeypatch.setattr(matcher, "_seq_cache_key", lambda _seq: "ambiguous")
     monkeypatch.setattr(matcher, "_cache_get", cache.get)
@@ -195,19 +204,19 @@ def test_persistent_hit_checked_against_queries_in_earlier_batches(monkeypatch):
     assert list(cache) == ["ambiguous"]
 
 
-def test_search_policy_invalidates_negative_cache_without_invalidating_geometry(tmp_path, monkeypatch):
+def test_search_policy_invalidates_hits_and_misses_without_invalidating_geometry(tmp_path, monkeypatch):
     original_config = copy.deepcopy(config_loader.get_config())
     cfg = copy.deepcopy(original_config)
     cfg.update(blast_cache_path=str(tmp_path / "cache.sqlite3"), blast_db_path=str(tmp_path),
                uniprot_fasta_path=str(tmp_path / "uniprot.fasta"), reference_manifest_id="fixed-generation",
-               structure_model_policy="first", diamond={"enabled": False},
+               structure_model_policy="first",
                network_annotations={"use_embedded_sifts": True})
     monkeypatch.setattr(matcher, "_CACHE_ENABLED", True)
     policy = matcher._search_policy_payload
 
     def old_policy():
         value = policy()
-        value["swissprot"]["selection_policy"]["version"] = 4
+        value["swissprot"]["selection_policy"]["version"] = 5
         return value
 
     try:
@@ -217,10 +226,15 @@ def test_search_policy_invalidates_negative_cache_without_invalidating_geometry(
         key = matcher._seq_cache_key("A" * 40)
         matcher._cache_put(key, matcher._no_hit_outcome())
         assert matcher._cache_get(key) == matcher._no_hit_outcome()
+        other = matcher._seq_cache_key("G" * 40)
+        hit = matcher.BlastHit("P12345", True, 300.0, 1e-40, 1.0, 99.0)
+        matcher._cache_put(other, matcher._hit_outcome(hit))
+        assert matcher._cache_get(other).hit.accession == "P12345"
 
         monkeypatch.setattr(matcher, "_search_policy_payload", policy)
         config_loader.activate_config(cfg)
         assert matcher._cache_get(key) is None
+        assert matcher._cache_get(other) is None
         assert profile_id() == old_profile
     finally:
         if matcher._CACHE_CONN is not None:

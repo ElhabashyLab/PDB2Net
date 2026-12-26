@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 from contextlib import contextmanager
 import hashlib
+import math
 import os
 import re
 import stat
@@ -14,7 +15,7 @@ from typing import Any, Dict, List, Mapping, Optional
 
 import gemmi
 
-from .atom_metadata import occupancy_overrides
+from .atom_metadata import atom_metadata, cif_category, read_mmcif_atoms
 from .config_loader import config
 from .coordinates import read_coordinates
 from .input_contract import InputValidationError
@@ -263,7 +264,10 @@ def _read_validated_gzip(
                         pending = chunk
                     before = pending
                     try:
-                        decoded = inflater.decompress(pending, IO_CHUNK_BYTES)
+                        # At most one byte past the remaining allowance is
+                        # needed to distinguish an exact fit from overflow.
+                        chunk_limit = IO_CHUNK_BYTES if maximum is None else min(IO_CHUNK_BYTES, maximum - total + 1)
+                        decoded = inflater.decompress(pending, chunk_limit)
                     except zlib.error as exc:
                         raise InputValidationError(
                             "INVALID_GZIP_INPUT",
@@ -430,11 +434,11 @@ def extract_structure_identity_from_filename(file_path: str) -> StructureIdentit
     extended_match = re.fullmatch(
         r"(pdb_[A-Za-z0-9]{8})(?:_xyz-enrich)?",
         stem,
-        flags=re.IGNORECASE,
+        flags=re.IGNORECASE | re.ASCII,
     )
     if extended_match:
         return identity_from_official_id(extended_match.group(1))
-    legacy_match = re.fullmatch(r"(?:pdb)?([0-9][A-Za-z0-9]{3})", stem, flags=re.IGNORECASE)
+    legacy_match = re.fullmatch(r"(?:pdb)?([0-9][A-Za-z0-9]{3})", stem, flags=re.IGNORECASE | re.ASCII)
     if legacy_match:
         return identity_from_official_id(legacy_match.group(1))
     return None
@@ -485,23 +489,19 @@ def _content_identity_claims(
 
     if extension in {".cif", ".mmcif"} and block is not None:
         add("data_block", getattr(block, "name", ""))
-        try:
-            add("_entry.id", block.find_value("_entry.id"))
-        except Exception:
-            pass
-        category = block.get_mmcif_category("_database_2.") or {}
-        row_count = max((len(values) for values in category.values()), default=0)
-        for index in range(row_count):
-            database_id = _clean_cif_value(
-                category.get("database_id", [None] * row_count)[index]
-                if index < len(category.get("database_id", []))
-                else None
-            )
-            if str(database_id or "").upper() != "PDB":
+        for tag in ("_entry.id", "_struct.entry_id"):
+            for value in block.find_values(tag):
+                add(tag, gemmi.cif.as_string(value))
+        # Only PDB rows describe the current PDB entry. Depositor, NDB and
+        # RCSB codes and superseded entries are separate identifiers.
+        category = cif_category(block, "_database_2.")
+        for index, database in enumerate(category.get("database_id", ())):
+            if str(database or "").strip().upper() != "PDB":
                 continue
-            code_values = category.get("database_code", [])
-            code = code_values[index] if index < len(code_values) else None
-            add("_database_2[PDB].database_code", code, require_official=True)
+            for field in ("database_code", "pdbx_database_accession"):
+                values = category.get(field, ())
+                if index < len(values):
+                    add(f"_database_2[PDB].{field}", values[index], require_official=True)
     else:
         for line in text.splitlines():
             if not line.startswith("HEADER"):
@@ -544,10 +544,46 @@ def _pdb_uniprot_references(text):
     return refs
 
 
+def _modelcif_references(block):
+    """Collect target and entry hints for checking a single-chain prediction."""
+    def rows(category):
+        columns = cif_category(block, category)
+        for values in zip(*columns.values()):
+            yield {key: str(value or "").strip() for key, value in zip(columns, values)}
+
+    accessions, entries = set(), set()
+    for row in rows("_database_2."):
+        if row.get("database_id", "").upper() == "ALPHAFOLDDB":
+            entries.add(row.get("database_code", ""))
+    uniprot_refs = set()
+    for category, field, isoform in (
+        ("_ma_target_ref_db_details.", "db_accession", "seq_db_isoform"),
+        ("_struct_ref.", "pdbx_db_accession", "pdbx_db_isoform"),
+    ):
+        for row in rows(category):
+            if row.get("db_name", "").upper() not in {"UNP", "UNIPROT", "UNIPROTKB"}:
+                continue
+            if category == "_struct_ref." and row.get("id"):
+                uniprot_refs.add(row["id"])
+            accession = row.get(field, "").upper()
+            variant = row.get(isoform, "").upper()
+            if variant.isdigit() and accession:
+                variant = accession.partition("-")[0] + "-" + variant
+            accessions.update((accession, variant))
+    for row in rows("_struct_ref_seq."):
+        entries.add(row.get("pdbx_pdb_id_code", ""))
+        if row.get("ref_id") in uniprot_refs:
+            accessions.add(row.get("pdbx_db_accession", "").upper())
+    return {value for value in accessions if is_uniprot_accession(value)}, entries
+
+
 def _local_identity(file_path: str, content_value: str | None = None) -> StructureIdentity:
     stem = (content_value or _structure_stem(file_path)).strip() or "STRUCTURE"
     source = "alphafold" if re.match(r"^AF[-_]", stem, flags=re.IGNORECASE) else "local"
-    return StructureIdentity(source, stem.upper())
+    try:
+        return StructureIdentity(source, stem.upper())
+    except ValueError as exc:
+        raise InputValidationError("INVALID_STRUCTURE_IDENTITY", str(exc)) from exc
 
 
 def _coordinate_bounds(payload):
@@ -614,27 +650,10 @@ def resolve_structure_identity(
         if isinstance(raw_identity, Mapping):
             identity = StructureIdentity.from_mapping(raw_identity)
             official[identity.key] = identity
-    if len(official) > 1:
-        details = ", ".join(f"{claim['source']}={claim['value']}" for claim in claims)
-        raise InputValidationError(
-            "CONFLICTING_STRUCTURE_IDENTITY",
-            f"Structure content contains conflicting identity claims ({details}).",
-        )
-
     content_identity = next(iter(official.values()), None)
-    local_claims = [
-        str(claim["value"])
-        for claim in claims
-        if claim.get("source") in {"data_block", "_entry.id", "PDB_HEADER"} and not claim.get("identity")
-    ]
+    local_claims = [str(claim["value"]) for claim in claims if not claim.get("identity")]
     normalized_local = {value.casefold() for value in local_claims}
-    if content_identity is not None and normalized_local:
-        details = ", ".join(f"{claim['source']}={claim['value']}" for claim in claims)
-        raise InputValidationError(
-            "CONFLICTING_STRUCTURE_IDENTITY",
-            f"Structure content contains conflicting identity claims ({details}).",
-        )
-    if len(normalized_local) > 1:
+    if len(official) + len(normalized_local) > 1:
         details = ", ".join(f"{claim['source']}={claim['value']}" for claim in claims)
         raise InputValidationError(
             "CONFLICTING_STRUCTURE_IDENTITY",
@@ -648,7 +667,19 @@ def resolve_structure_identity(
     if content_identity is None and local_claims:
         content_identity = _local_identity(file_path, local_claims[0])
 
-    filename_identity = extract_structure_identity_from_filename(file_path) or _local_identity(file_path)
+    filename_identity = extract_structure_identity_from_filename(file_path)
+    if filename_identity is None:
+        try:
+            filename_identity = _local_identity(file_path)
+        except InputValidationError:
+            if content_identity is None:
+                raise
+            # A filename can be legal on disk but unsafe as a structure key.
+            claims.append({"source": "filename", "value": _structure_stem(file_path), "identity": None})
+            return content_identity, [{
+                "code": "STRUCTURE_FILENAME_ID_MISMATCH",
+                "message": f"Content identity {content_identity.display_id} takes precedence over an invalid filename identity.",
+            }], claims
     claims.append(
         {
             "source": "filename",
@@ -714,6 +745,28 @@ def get_pdb_id(file_path: str) -> str:
     return get_structure_identity(file_path).display_id
 
 
+_PDB_ATOM_ROW = re.compile(rb"^(?:ATOM|HETA)[^\n]{50}", re.IGNORECASE | re.MULTILINE)
+
+
+def _pdb_coordinate_input(payload: bytes, text: str) -> str:
+    """Preserve invalid XYZ fields for the same eligibility check as mmCIF."""
+    # Gemmi dispatches on the first four bytes and can read a blank as
+    # zero or accept just a numeric prefix. Check the original fixed columns.
+    # Only malformed inputs need a private copy. Keep the source hash intact.
+    data = payload.removeprefix(b"\xef\xbb\xbf")
+    marked = None
+    for row in _PDB_ATOM_ROW.finditer(data):
+        for offset in (30, 38, 46):
+            start = row.start() + offset
+            field = data[start:start + 8].strip().decode("ascii", "replace")
+            # Parenthesized uncertainties are CIF syntax, not PDB numbers.
+            if "(" in field or field.startswith("+-") or not math.isfinite(gemmi.cif.as_number(field)):
+                if marked is None:
+                    marked = bytearray(data)
+                marked[start:start + 8] = b"     nan"
+    return marked.decode("utf-8") if marked is not None else text
+
+
 def parse_structure_input(
     file_path: str,
     *,
@@ -744,7 +797,7 @@ def parse_structure_input(
             f"Structure input is not valid UTF-8 text: {Path(file_path).name}",
         ) from exc
 
-    atom_mapping = overrides = None
+    atom_mapping = atom_info = None
     embedded: Dict[str, Any] = {"is_enriched": False, "by_chain": {}, "counts": {}, "warnings": []}
     block = None
     try:
@@ -761,11 +814,11 @@ def parse_structure_input(
                 text = ""
                 if block.find_mmcif_category("_atom_site."):
                     raise ValueError("Duplicate atom table")
-                structure, atom_mapping, overrides = read_atom_blocks(payload, bounds, block, file_path)
+                structure, atom_mapping, atom_info = read_atom_blocks(payload, bounds, block, file_path)
             else:
-                structure = gemmi.make_structure_from_block(block)
+                structure = read_mmcif_atoms(block, payload)
         else:
-            structure = gemmi.read_pdb_string(text)
+            structure = gemmi.read_pdb_string(_pdb_coordinate_input(payload, text))
     except InputValidationError:
         raise
     except (RuntimeError, ValueError) as exc:
@@ -781,7 +834,7 @@ def parse_structure_input(
     digest = hashlib.sha256(payload).hexdigest()
     identity, warnings, claims = resolve_structure_identity(file_path, text=text, block=block, source_digest=digest)
     structure.setup_entities()
-    occupancies = occupancy_overrides(structure, text=text, block=block, file_path=file_path, overrides=overrides)
+    atom_info = atom_metadata(structure, text=text, block=block, file_path=file_path, metadata=atom_info)
     after = input_file_signature(file_path)
     if after != before or (expected_signature is not None and after != expected_signature):
         _raise_changed(file_path)
@@ -790,10 +843,12 @@ def parse_structure_input(
         "source_sha256": digest,
         "coordinates": read_coordinates(structure, block, text, original_only=original_only),
         "source_expanded_bytes": len(payload),
-        "atom_occupancies": occupancies,
+        "atom_metadata": atom_info,
         "structure_identity": identity.as_dict(),
         "pdb_uniprot_refs": (_pdb_uniprot_references(text)
                              if input_format == "pdb" and identity.source != "pdb" else {}),
+        "modelcif_refs": (_modelcif_references(block)
+                          if block is not None and identity.source != "pdb" else (set(), set())),
         "identity_warnings": warnings,
         "identity_claims": claims,
         "native_taxids": mmcif_native_taxids(block) if block is not None else pdb_native_taxids(text),

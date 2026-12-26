@@ -11,14 +11,16 @@ import csv
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import io
+from itertools import groupby
+from operator import itemgetter
 import os
 from pathlib import Path
 import shutil
 from typing import Any, BinaryIO, Dict, List, Sequence
 
-from .contact_atoms import ContactView, unique_contacts
-
 from .artifact_names import portable_artifact_stem
+from .contact_atoms import ContactView, iter_contact_rows
+from .csv_text import csv_cell
 from .input_contract import InputValidationError
 
 DETAILED_INTERACTION_COLUMNS = (
@@ -38,6 +40,16 @@ DETAILED_INTERACTION_FILENAME_SUFFIX = "_detailed_interactions"
 
 
 _WRITE_BUFFER_BYTES = 1024 * 1024
+
+
+def _residue_cell(number: str, insertion: str, label: str) -> str:
+    if insertion and not (len(insertion) == 1 and insertion.isascii() and insertion.isalpha()):
+        # Stored labels concatenate the original number and insertion. Keep
+        # the suffix intact even if the insertion or name contains a colon.
+        suffix = label[len(number) + len(insertion):]
+        code = insertion.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+        label = f"{number}[{code}]{suffix}"
+    return csv_cell(label)
 
 
 class _TableLimit(InputValidationError):
@@ -150,7 +162,8 @@ class _AtomicBoundedCsvWriter:
         self._handle: BinaryIO | None = None
         self._buffer = bytearray()
         self._row = io.StringIO(newline="")
-        self._writer = csv.writer(self._row, lineterminator="\n")
+        # CRLF makes the writer quote fields containing either CR or LF.
+        self._writer = csv.writer(self._row, lineterminator="\r\n")
 
     def __enter__(self) -> "_AtomicBoundedCsvWriter":
         if self.output_file.exists() or self.output_file.is_symlink():
@@ -169,7 +182,8 @@ class _AtomicBoundedCsvWriter:
         self._row.seek(0)
         self._row.truncate()
         self._writer.writerow(values)
-        payload = self._row.getvalue().encode("utf-8")
+        # Keep the existing LF record separator and count only emitted bytes.
+        payload = (self._row.getvalue()[:-2] + "\n").encode("utf-8")
         self.budget.reserve(len(payload), rows=rows)
         if self._buffer and len(self._buffer) + len(payload) > _WRITE_BUFFER_BYTES:
             self._flush()
@@ -261,9 +275,7 @@ def export_detailed_interactions(
             for key in (a, b):
                 if key not in views:
                     views[key] = ContactView(chains_by_unique_id[key])
-            for left, right, distance in unique_contacts(views[a], views[b], radius, budget=active_budget):
-                yield (a, b, left.site[0], left.site[1], left.residue, left.atom_name,
-                       right.site[0], right.site[1], right.residue, right.atom_name, distance)
+            yield from iter_contact_rows(views, a, b, radius, budget=active_budget)
 
     variants = structure_data.get("variants") or [{"label": pdb_id, "id": None}]
     rows = measured_rows() if contact_rows is None else contact_rows
@@ -293,22 +305,29 @@ def export_detailed_interactions(
                     for _ in rows:
                         pass
             stack.push(finish_validation)
-        single = next(iter(writers.values())) if len(writers) == 1 else None
-        for row in rows:
-            a, b = row[:2]
-            edge = accepted.get((a, b))
+        pdb_cell = csv_cell(pdb_id)
+        # Contact streams are ordered by pair. Encode shared text and select
+        # destination tables once per pair while streaming individual rows.
+        for pair, contacts in groupby(rows, key=itemgetter(0, 1)):
+            edge = accepted.get(pair)
             if edge is None:
                 continue
+            a, b = pair
             left, right = chains_by_unique_id[a], chains_by_unique_id[b]
-            values = (
-                pdb_id, a if include_models else str(left.get("chain_id") or ""), row[4], row[5],
-                b if include_models else str(right.get("chain_id") or ""), row[8], row[9], round(row[10], 2),
-                left.get("uniprot_id", "UNKNOWN"), right.get("uniprot_id", "UNKNOWN"),
-                edge.get("interaction_type", "AA"),
-            )
-            if single is not None:
-                single.write(values)
-            else:
-                for key in left["_memberships"] & right["_memberships"]:
-                    writers[key].write(values)
+            chain_a = csv_cell(a if include_models else str(left.get("chain_id") or ""))
+            chain_b = csv_cell(b if include_models else str(right.get("chain_id") or ""))
+            uniprot_a = csv_cell(left.get("uniprot_id", "UNKNOWN"))
+            uniprot_b = csv_cell(right.get("uniprot_id", "UNKNOWN"))
+            interaction = csv_cell(edge.get("interaction_type", "AA"))
+            destinations = writers.values()
+            if len(writers) > 1:
+                destinations = [writers[key] for key in left["_memberships"] & right["_memberships"]]
+            for row in contacts:
+                values = (
+                    pdb_cell, chain_a, _residue_cell(row[2], row[3], row[4]), csv_cell(row[5]),
+                    chain_b, _residue_cell(row[6], row[7], row[8]), csv_cell(row[9]), round(row[10], 2),
+                    uniprot_a, uniprot_b, interaction,
+                )
+                for writer in destinations:
+                    writer.write(values)
     return active_budget

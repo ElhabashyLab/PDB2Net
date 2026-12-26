@@ -15,7 +15,7 @@ from .reference_data import is_uniprot_accession
 
 
 LEGACY_PDB_ID_RE = re.compile(r"^[0-9][A-Za-z0-9]{3}$")
-EXTENDED_PDB_ID_RE = re.compile(r"^pdb_[A-Za-z0-9]{8}$", re.IGNORECASE)
+EXTENDED_PDB_ID_RE = re.compile(r"^pdb_[A-Za-z0-9]{8}$", re.IGNORECASE | re.ASCII)
 
 
 def extended_pdb_id(legacy_id: str) -> str:
@@ -28,7 +28,7 @@ def extended_pdb_id(legacy_id: str) -> str:
 
 def legacy_pdb_id(extended_id: str) -> str | None:
     """Return the legacy alias encoded by an extended ID, when one exists."""
-    value = str(extended_id or "").strip().lower()
+    value = str(extended_id or "").strip()
     if not EXTENDED_PDB_ID_RE.fullmatch(value):
         return None
     payload = value[4:]
@@ -66,7 +66,7 @@ class StructureIdentity:
     def __post_init__(self) -> None:
         source = str(self.source or "").strip().lower()
         canonical = str(self.canonical_id or "").strip()
-        legacy = str(self.legacy_id).strip().lower() if self.legacy_id else None
+        legacy = str(self.legacy_id).strip() if self.legacy_id else None
         if source not in {"pdb", "local", "alphafold"}:
             raise ValueError("Structure identity source is unsupported.")
         if not canonical:
@@ -79,7 +79,7 @@ class StructureIdentity:
         if source == "pdb":
             canonical = canonical_pdb_id(canonical)
             encoded_legacy = legacy_pdb_id(canonical)
-            if legacy is not None and legacy != encoded_legacy:
+            if legacy is not None and (not LEGACY_PDB_ID_RE.fullmatch(legacy) or legacy.lower() != encoded_legacy):
                 raise ValueError("Legacy and extended PDB IDs do not describe the same entry.")
             legacy = encoded_legacy
         else:

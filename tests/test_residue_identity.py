@@ -6,10 +6,8 @@ import pytest
 
 from pdb2net import distances, pipeline
 from pdb2net.config_loader import config
-from pdb2net.detailed_results_exporter import (
-    DETAILED_INTERACTION_COLUMNS,
-    export_detailed_interactions,
-)
+from pdb2net.detailed_results_exporter import export_detailed_interactions
+from reference_oracle import CONTACT_CSV_COLUMNS
 
 
 # chain, author number, insertion code, residue name, x coordinate.
@@ -83,7 +81,7 @@ def test_author_residue_identity_survives_parsing_and_csv(tmp_path, monkeypatch,
 
     with (tmp_path / "csv/1ABC_detailed_interactions.csv").open(newline="") as handle:
         reader = csv.DictReader(handle)
-        assert tuple(reader.fieldnames) == DETAILED_INTERACTION_COLUMNS
+        assert tuple(reader.fieldnames) == CONTACT_CSV_COLUMNS
         rows = list(reader)
     expected = set()
     for model in ([1] if policy == "first" else [1, 2]):
@@ -91,7 +89,7 @@ def test_author_residue_identity_survives_parsing_and_csv(tmp_path, monkeypatch,
         expected.update(
             (prefix + "A", residue, "CA", prefix + "B", "1:ALA", "CA", distance)
             for residue, distance in [
-                ("-1:GLY", 4.0), ("0:ALA", 3.0), ("10:ALA", 2.0), ("10A:ALA", 1.0),
+                ("'-1:GLY", 4.0), ("0:ALA", 3.0), ("10:ALA", 2.0), ("10A:ALA", 1.0),
             ]
         )
     assert len(rows) == len(expected)

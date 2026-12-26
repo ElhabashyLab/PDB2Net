@@ -86,6 +86,28 @@ an assigned protein. Combined protein outputs contain no nucleic-acid nodes.
 Sums may increase when additional similar structures are supplied and cannot
 recover individual chain contributions without the chain networks.
 
+### Partial SIFTS mappings
+
+The UniProt ID labels the entire chain in protein projections, identity links
+and the `UniProt_A` and `UniProt_B` columns of the contact CSV. A protein edge
+counts contacts anywhere on the participating chains. Even a high-confidence
+assignment can cover only part of a chain.
+
+For example, the frozen SIFTS table maps chain E of 1AO7 to P01850 over PDB
+sequence positions 117–245. In assembly 1, the 105 atom pairs with chain A
+and 119 with chain C involve positions 30, 94 and 96–102 on E. Both protein
+edges retain their weights, although every one of those contacts lies
+outside the reported segment.
+
+Raw and prepared runs flag partial mappings in chain and protein tooltips.
+The `PARTIAL_SIFTS_MAPPING` warning identifies a gap in the sequence ranges
+of the selected, unambiguous assignment. Core checks external `RES_BEG` and
+`RES_END` or the best embedded segments for a single label chain. A trailing
+gap requires a chain length from the PDB SEQRES FASTA header. Author residue
+numbers and observed chain lengths use different conventions. Segment
+boundaries alone cannot establish residue-level correspondence, and the
+absence of a warning does not guarantee complete coverage.
+
 ## Identity links
 
 Identity links connect chains sharing a UniProt accession across distinct input

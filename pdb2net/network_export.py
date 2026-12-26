@@ -5,13 +5,7 @@ from pathlib import Path
 import re
 from xml.sax.saxutils import escape, quoteattr
 
-
-def _cell(value):
-    # Spreadsheet applications can execute formulas even inside quoted fields.
-    if isinstance(value, str) and (value.startswith(("\t", "\r", "\n"))
-                                   or value.lstrip().startswith(("=", "+", "-", "@"))):
-        return "'" + value
-    return value
+from .csv_text import csv_cell
 
 
 def write_tables(path: Path, nodes, edges, declarations) -> None:
@@ -22,11 +16,11 @@ def write_tables(path: Path, nodes, edges, declarations) -> None:
         fields = declarations[kind]
         with path.with_name(f"{path.stem}_{kind}.csv").open("x", encoding="utf-8", newline="") as stream:
             writer = csv.writer(stream)
-            writer.writerow([*fixed, *map(_cell, fields)])
+            writer.writerow([*fixed, *map(csv_cell, fields)])
             for record in records:
                 writer.writerow([
                     *(record[key] for key in fixed.values()),
-                    *(_cell(record["v"].get(key, "")) for key in fields),
+                    *(csv_cell(record["v"].get(key, "")) for key in fields),
                 ])
 
 

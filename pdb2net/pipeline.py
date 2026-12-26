@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gc
-import math
 import os
 import re
 import shutil
@@ -13,10 +12,16 @@ from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import groupby
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, MutableMapping, Optional, Union
 
-from .config_loader import activate_config as _activate_parsing_worker, config, validate_sequence_search_timeout
+from .config_loader import (
+    activate_config as _activate_parsing_worker,
+    config,
+    normalize_resource_limits,
+    validate_runtime_options,
+)
 from .components import linked_network_groups, make_component_title
 from .cytoscape import create_cytoscape_network, generate_nodes_from_atom_data, live_network_run
 from .data_processor import process_structure
@@ -56,14 +61,16 @@ from .outputs import (
     collect_generated_outputs,
     collect_web_outputs,
     create_run_output_paths,
+    reserve_run_output_paths,
     reserve_web_output_directory,
+    validate_output_roots,
     write_failed_run_manifest,
     write_run_manifest,
     write_run_summary,
     write_runtime_analysis,
 )
 from .protein_network import create_protein_network
-from .residue_types import NUCLEIC_ACID_TYPES, count_polymer_lengths
+from .residue_types import NUCLEIC_ACID_TYPES, count_polymer_lengths, observed_positions
 from .structure_identity import StructureIdentity, identity_from_official_id
 from .taxonomy import configured_taxonomy
 from .coordinates import (
@@ -72,11 +79,9 @@ from .coordinates import (
 from .uniprot_matcher import (
     _search_policy_payload,
     _direct_uniprot_accession_for_structure,
+    _direct_uniprot_warning,
     _prepare_blast_sequence,
     classify_molecule_type,
-    diamond_uniref90_enabled,
-    get_diamond_executable,
-    get_diamond_uniref90_db_path,
     parallel_blast_search,
 )
 from .unknown_molecule_uniprot import process_molecule_info
@@ -93,17 +98,6 @@ NETWORK_OUTPUT_FIELDS = (
 ALL_MODEL_FORBIDDEN_NETWORKS = (
     "protein_per_pdb",
     "combined_protein_network",
-)
-RESOURCE_LIMIT_FIELDS = (
-    "max_input_files",
-    "max_total_input_bytes",
-    "max_single_input_bytes",
-    "max_processing_batch_bytes",
-    "max_total_input_expanded_bytes",
-    "max_single_input_expanded_bytes",
-    "max_detailed_interaction_rows",
-    "max_detailed_interaction_bytes",
-    "min_output_free_bytes",
 )
 CHAIN_NETWORK_TITLE = "Chain_Interaction_Network"
 COMBINED_CHAIN_NETWORK_TITLE = "Combined_Network"
@@ -215,13 +209,20 @@ def process_single_file(
             "structure_identity": identity.as_dict(),
             "structure": parsed["structure"],
             "coordinates": parsed["coordinates"],
-            "atom_occupancies": parsed.get("atom_occupancies", {}),
+            "atom_metadata": parsed.get("atom_metadata"),
             "compact_atoms": parsed.get("source_expanded_bytes", 0) >= LARGE_CIF_BYTES,
         }
     )
-    from .contact_atoms import OccupancyAudit, contact_positions
+    from .contact_atoms import PLACEMENT_CHECK_SCALE, OccupancyAudit, contact_positions
+    from .coordinates import PlacedResidues
 
     retained_chains, contact_warnings = [], []
+    if (metadata := parsed.get("atom_metadata")) and metadata.label_fallbacks:
+        contact_warnings.append({
+            "code": "MMCIF_ATOM_LABEL_FALLBACK",
+            "message": (f"{Path(file_path).name}: {metadata.label_fallbacks} mmCIF atom rows lack "
+                        "label_atom_id. C-alpha selection uses auth_atom_id for these rows."),
+        })
     occupancy_audit = OccupancyAudit()
     for chain in processed["atom_data"]:
         # Consume all candidates so invalid metadata cannot hide after a valid atom.
@@ -242,10 +243,35 @@ def process_single_file(
             chain["_negative_occupancy_checked"] = True
     contact_warnings.extend(occupancy_warnings)
     processed["atom_data"] = retained_chains
+    # Count source positions before assembly copies can repeat the same site.
+    ambiguous = sum(name is None for chain in retained_chains
+                    for name, _ in observed_positions(chain["residues"]))
+    if ambiguous:
+        contact_warnings.append({
+            "code": "AMBIGUOUS_POLYMER_POSITIONS",
+            "message": (f"{Path(file_path).name}: found {ambiguous} observed polymer "
+                        f"position{'s' if ambiguous != 1 else ''} with multiple residue identities. "
+                        "Each counts once and is represented by X in the search sequence."),
+        })
     if retained_chains:
         build_assemblies(processed, parsed, policy, prepare=prepare)
         if not prepare:
             select_coordinates(processed, config)
+        # A finite translation and finite source can still overflow on addition.
+        # Check only at extreme scales while the error is local to this file.
+        for chain in processed["atom_data"]:
+            residues = chain["residues"]
+            if not isinstance(residues, PlacedResidues):
+                continue
+            try:
+                offset = max(abs(float(t)) for t in residues.translation)
+            except OverflowError as exc:
+                raise InputValidationError(
+                    "INVALID_ATOM_COORDINATES", "Assembly translation exceeds the coordinate range."
+                ) from exc
+            if occupancy_audit.check_placements or offset > PLACEMENT_CHECK_SCALE:
+                for _ in contact_positions(chain):
+                    pass
     annotation_cfg = network_annotation_config()
     apply_embedded_annotations(
         processed["atom_data"],
@@ -257,18 +283,9 @@ def process_single_file(
     processed["input_warnings"] = list(parsed.get("identity_warnings", [])) + list(
         parsed.get("embedded_annotations", {}).get("warnings", [])
     ) + contact_warnings + processed.get("input_warnings", [])
-    if parsed.get("pdb_uniprot_refs") and (hint := _direct_uniprot_accession_for_structure(processed)):
-        chain = processed["atom_data"][0]
-        refs = parsed["pdb_uniprot_refs"].get(chain.get("source_chain_id", chain["chain_id"]), set())
-        if refs and all(hint.split("-")[0] != ref.split("-")[0]
-                        or ("-" in hint and "-" in ref and hint != ref) for ref in refs):
-            chain["filename_accession_conflict"] = True
-            processed["input_warnings"].append({
-                "code": "UNIPROT_FILENAME_DBREF_MISMATCH",
-                "message": (f"{Path(file_path).name}: filename accession {hint} conflicts with the UniProt "
-                            f"DBREF for chain {chain['chain_id']}. The filename was ignored for annotation. "
-                            "Eligible sequences use sequence search."),
-            })
+    if warning := _direct_uniprot_warning(processed, parsed):
+        processed["atom_data"][0]["filename_accession_conflict"] = True
+        processed["input_warnings"].append(warning)
     processed["input_format"] = parsed["input_format"]
     processed["input_kind"] = parsed["input_kind"]
     processed["source_sha256"] = parsed.get("source_sha256")
@@ -285,52 +302,35 @@ def discover_input_files(input_path_or_filelist: Union[str, List[str]], *, allow
     return validate_input_folder(input_path_or_filelist, allow_empty=allow_empty)
 
 
-RESOURCE_LIMIT_KEYS = RESOURCE_LIMIT_FIELDS
-
-
-def _resource_limits() -> Dict[str, Optional[int]]:
+def _resource_limits(settings: Mapping[str, Any] | None = None) -> Dict[str, Optional[int]]:
     """Return validated optional resource limits; ``None`` means unlimited."""
-    raw = config.get("resource_limits", {})
-    values = raw if isinstance(raw, Mapping) else {}
-    normalized: Dict[str, Optional[int]] = {}
-    for key in RESOURCE_LIMIT_KEYS:
-        value = values.get(key)
-        if value in (None, ""):
-            normalized[key] = None
-            continue
-        if isinstance(value, bool):
-            raise InputValidationError(
-                "INVALID_RESOURCE_LIMIT",
-                f"resource_limits.{key} must be a positive integer or null.",
-            )
-        try:
-            parsed = int(value)
-        except (TypeError, ValueError) as exc:
-            raise InputValidationError(
-                "INVALID_RESOURCE_LIMIT",
-                f"resource_limits.{key} must be a positive integer or null.",
-            ) from exc
-        if parsed <= 0:
-            raise InputValidationError(
-                "INVALID_RESOURCE_LIMIT",
-                f"resource_limits.{key} must be a positive integer or null.",
-            )
-        normalized[key] = parsed
-    return normalized
-
-
-def _combined_graph_limits() -> Dict[str, Optional[int]]:
-    """Validate combined-network caps before expensive pipeline stages."""
+    settings = config if settings is None else settings
     try:
-        return normalize_combined_graph_limits(config.get("combined_graph_limits"))
+        return normalize_resource_limits(settings.get("resource_limits", {}))
+    except ValueError as exc:
+        raise InputValidationError("INVALID_RESOURCE_LIMIT", str(exc)) from exc
+
+
+def _combined_graph_limits(settings: Mapping[str, Any] | None = None) -> Dict[str, Optional[int]]:
+    """Validate combined-network caps before expensive pipeline stages."""
+    settings = config if settings is None else settings
+    try:
+        raw = settings.get("combined_graph_limits", {})
+        if raw is None:
+            raise ValueError("combined_graph_limits must be a JSON object.")
+        return normalize_combined_graph_limits(raw)
     except ValueError as exc:
         raise InputValidationError("INVALID_COMBINED_GRAPH_LIMIT", str(exc)) from exc
 
 
-def _validate_analysis_config() -> None:
+def _validate_analysis_config(settings: Mapping[str, Any] | None = None) -> None:
     """Validate scientific settings before references, parsing, or Cytoscape."""
-    validate_sequence_search_timeout(config.get("sequence_search_timeout_seconds"))
-    networks = config.get("networks")
+    settings = config if settings is None else settings
+    validate_runtime_options(settings)
+    _resource_limits(settings)
+    _combined_graph_limits(settings)
+    network_annotation_config(settings.get("network_annotations", {}))
+    networks = settings.get("networks")
     if not isinstance(networks, Mapping):
         raise InputValidationError("INVALID_NETWORK_CONFIG", "networks must be a JSON object.")
     for field in NETWORK_OUTPUT_FIELDS:
@@ -339,7 +339,7 @@ def _validate_analysis_config() -> None:
                 "INVALID_NETWORK_CONFIG", f"networks.{field} must be true or false."
             )
 
-    formats = config.get("network_formats", ["cx2"])
+    formats = settings.get("network_formats", ["cx2"])
     if (not isinstance(formats, list) or not formats
             or any(item not in ("cx2", "csv", "graphml") for item in formats)
             or len(set(formats)) != len(formats)):
@@ -348,14 +348,14 @@ def _validate_analysis_config() -> None:
             "network_formats must be a non-empty list of distinct formats from cx2, csv and graphml.",
         )
 
-    if config.get("layout_mode", "python_fast") != "python_fast":
+    if settings.get("layout_mode", "python_fast") != "python_fast":
         raise InputValidationError(
             "INVALID_LAYOUT_MODE",
             "layout_mode must be 'python_fast'.",
         )
 
-    policy = model_policy(config)
-    if assembly_policy(config) == "all" and (networks["combined_chain_network"] or networks["combined_protein_network"]):
+    policy = model_policy(settings)
+    if assembly_policy(settings) == "all" and (networks["combined_chain_network"] or networks["combined_protein_network"]):
         raise InputValidationError("COMBINED_NETWORKS_UNSUPPORTED_FOR_ALL_ASSEMBLIES",
                                    "Choose a single assembly or disable combined networks.")
     if policy == "all" and any(networks.get(field) for field in ALL_MODEL_FORBIDDEN_NETWORKS):
@@ -365,7 +365,7 @@ def _validate_analysis_config() -> None:
             "select model-separated chain networks or choose one model.",
         )
 
-    thresholds = config.get("distance_thresholds")
+    thresholds = settings.get("distance_thresholds")
     if not isinstance(thresholds, Mapping):
         raise InputValidationError(
             "INVALID_DISTANCE_THRESHOLDS", "distance_thresholds must be a JSON object."
@@ -374,19 +374,14 @@ def _validate_analysis_config() -> None:
         minimum = float(rule["minimum"])
         maximum = float(rule["maximum"])
         value = thresholds.get(field)
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise InputValidationError(
-                "INVALID_DISTANCE_THRESHOLDS",
-                f"distance_thresholds.{field} must be a number from {minimum:g} to {maximum:g}.",
-            )
-        number = float(value)
-        if not math.isfinite(number) or number < minimum or number > maximum:
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not minimum <= value <= maximum):
             raise InputValidationError(
                 "INVALID_DISTANCE_THRESHOLDS",
                 f"distance_thresholds.{field} must be a number from {minimum:g} to {maximum:g}.",
             )
 
-    filters = config.get("interaction_filters")
+    filters = settings.get("interaction_filters")
     if not isinstance(filters, Mapping):
         raise InputValidationError(
             "INVALID_INTERACTION_FILTERS", "interaction_filters must be a JSON object."
@@ -404,7 +399,7 @@ def _validate_analysis_config() -> None:
                 "INVALID_INTERACTION_FILTERS",
                 f"interaction_filters.{field} must be an integer from {minimum} to {maximum}.",
             )
-    if not isinstance(config.get("export_detailed_interactions", False), bool):
+    if not isinstance(settings.get("export_detailed_interactions", False), bool):
         raise InputValidationError(
             "INVALID_EXPORT_CONFIG", "export_detailed_interactions must be true or false."
         )
@@ -512,6 +507,8 @@ def inspect_input_files(
     expanded_file_sizes: List[int] = []
     file_signatures: List[FileSignature] = []
     file_sha256: List[str] = []
+    total_bytes = total_expanded = 0
+    expanded_budget = limits["max_total_input_expanded_bytes"] if enforce_aggregate_limits else None
     for file_path in file_paths:
         path = Path(file_path)
         try:
@@ -528,24 +525,34 @@ def inspect_input_files(
                 "INPUT_FILE_BYTES_LIMIT_EXCEEDED",
                 f"Input file {path.name} is {size} bytes; configured maximum is {max_single}.",
             )
+        total_bytes += size
+        if enforce_aggregate_limits:
+            _validate_input_total_bytes(total_bytes, limits)
         file_sizes.append(size)
 
+        maximum_expanded = limits["max_single_input_expanded_bytes"]
+        remaining = expanded_budget - total_expanded if expanded_budget is not None else None
+        aggregate_binds = remaining is not None and (maximum_expanded is None or remaining < maximum_expanded)
         try:
             _payload, expanded_size, raw_sha256 = read_validated_structure_bytes(
                 str(path),
                 expected_signature=signature,
-                maximum_expanded_bytes=limits["max_single_input_expanded_bytes"],
+                maximum_expanded_bytes=remaining if aggregate_binds else maximum_expanded,
                 collect=False,
                 include_sha256=True,
             )
         except InputValidationError as exc:
+            if aggregate_binds and exc.code == "INPUT_FILE_EXPANDED_BYTES_LIMIT_EXCEEDED":
+                raise InputValidationError(
+                    "INPUT_TOTAL_EXPANDED_BYTES_LIMIT_EXCEEDED",
+                    f"Expanded inputs exceed the configured total of {expanded_budget} bytes.",
+                ) from exc
             if errors_by_path is None or exc.code != "EMPTY_INPUT_FILE":
                 raise
             # Preserve every original input in resource accounting. This empty
             # file will not enter identity resolution or the parsing scheduler.
             errors_by_path[file_path] = InputValidationError(exc.code, INPUT_EXCLUSION_REASONS[exc.code])
             expanded_size, raw_sha256 = 0, ""
-        maximum_expanded = limits["max_single_input_expanded_bytes"]
         if maximum_expanded is not None and expanded_size > maximum_expanded:
             raise InputValidationError(
                 "INPUT_FILE_EXPANDED_BYTES_LIMIT_EXCEEDED",
@@ -559,6 +566,9 @@ def inspect_input_files(
                 f"Expanded input file {path.name} is {expanded_size} bytes and cannot fit within the "
                 f"configured processing batch limit of {max_batch} bytes.",
             )
+        total_expanded += expanded_size
+        if enforce_aggregate_limits:
+            _validate_input_total_expanded_bytes(total_expanded, limits)
         expanded_file_sizes.append(expanded_size)
         file_sha256.append(raw_sha256)
         if input_file_signature(path) != signature:
@@ -574,9 +584,6 @@ def inspect_input_files(
         tuple(file_signatures),
         tuple(file_sha256),
     )
-    if enforce_aggregate_limits:
-        _validate_input_total_bytes(inventory.total_bytes, limits)
-        _validate_input_total_expanded_bytes(inventory.total_expanded_bytes, limits)
     return inventory
 
 
@@ -608,11 +615,18 @@ def create_processing_batches(
         yield current
 
 
-def _validate_output_root() -> None:
-    """Ensure the configured output folder can hold timestamped run outputs."""
-    configured_output = str(config.get("output_path") or "").strip()
-    if not configured_output:
+def _validate_output_root(
+    web_output_dir: str | None = None, output_paths: RunOutputPaths | None = None,
+) -> None:
+    """Validate destinations before writing anything, including failure reports."""
+    configured_output = str(config.get("output_path") or "")
+    if not configured_output.strip():
         raise InputValidationError("OUTPUT_PATH_MISSING", "output_path is not configured.")
+    validate_output_roots(configured_output, web_output_dir)
+    if output_paths is not None:
+        validate_output_roots(output_paths.run_output_path, web_output_dir)
+        reserve_run_output_paths(output_paths)
+        return
     output_root = Path(configured_output)
     try:
         output_root.mkdir(parents=True, exist_ok=True)
@@ -805,26 +819,6 @@ def _validate_blast_ready_if_needed(combined_data: List[Dict[str, Any]]) -> None
             f"Missing: {', '.join(missing)}",
         )
 
-    if diamond_uniref90_enabled():
-        diamond = get_diamond_executable()
-        if os.path.sep in diamond or (os.path.altsep and os.path.altsep in diamond):
-            diamond_ok = os.path.exists(diamond)
-        else:
-            diamond_ok = shutil.which(diamond) is not None
-        if not diamond_ok:
-            raise InputValidationError("DIAMOND_NOT_FOUND", f"DIAMOND executable is not available: {diamond}")
-
-        diamond_db_path = get_diamond_uniref90_db_path()
-        diamond_db_ok = bool(diamond_db_path) and (
-            os.path.exists(diamond_db_path) or os.path.exists(diamond_db_path + ".dmnd")
-        )
-        if not diamond_db_ok:
-            raise InputValidationError(
-                "DIAMOND_DATABASE_MISSING",
-                "DIAMOND/UniRef90 fallback is enabled but the DIAMOND database is missing. "
-                f"Configure diamond.uniref90_db_path or PDB2NET_DIAMOND_UNIREF90_DB. Path: {diamond_db_path}",
-            )
-
 
 def _compact_structure_summaries(structures: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Drop atom coordinates after distance/detail work while preserving network metadata."""
@@ -898,23 +892,12 @@ def _annotation_summary(combined_data: List[Dict[str, Any]]) -> Dict[str, Any]:
                 by_confidence[confidence or "not_reported"] += 1
 
     annotation_cfg = network_annotation_config()
-    policy = _search_policy_payload()
-    diamond = policy["diamond"]
-    if not diamond["enabled"]:
-        diamond = {"enabled": False}
-    else:
-        if diamond["sensitivity"] not in {"default", "fast", "mid-sensitive", "sensitive",
-                                          "more-sensitive", "very-sensitive", "ultra-sensitive"}:
-            del diamond["sensitivity"]
-        if diamond["assign_uniprot_id"] not in {"never", "always", "high_confidence"}:
-            del diamond["assign_uniprot_id"]
     return {
         "uniprot_assigned": chains_total - sum(unassigned.values()),
         "uniprot_unassigned": sum(unassigned.values()),
         "unassigned_by_reason": dict(sorted(unassigned.items())),
-        "diamond": diamond,
         "swissprot": {
-            **policy["swissprot"],
+            **_search_policy_payload()["swissprot"],
             "threshold_fields": ["max_evalue", "base_query_coverage_fraction", "min_identity_percent", "min_bitscore"],
             "threshold_length_ranges": {"short": "<80", "medium": "80-199", "long": ">=200"},
             "coverage_relaxation": {"min_extra_bitscore": 40, "min_extra_identity_points": 5,
@@ -1056,14 +1039,6 @@ def _reference_summary() -> Dict[str, Any]:
     """Record reference identity and lightweight file metadata without hashing large data."""
     blast_db_path = str(config.get("blast_db_path") or "")
     blast_prefix = Path(blast_db_path) / "uniprot_db" if blast_db_path else None
-    diamond_path_value = get_diamond_uniref90_db_path() if diamond_uniref90_enabled() else ""
-    diamond_path = Path(diamond_path_value)
-    if diamond_path_value and not diamond_path.exists() and Path(diamond_path_value + ".dmnd").exists():
-        diamond_path = Path(diamond_path_value + ".dmnd")
-    try:
-        diamond_size = diamond_path.stat().st_size if diamond_path_value and diamond_path.is_file() else None
-    except OSError:
-        diamond_size = None
 
     return {
         "manifest_id": str(config.get("reference_manifest_id") or "") or None,
@@ -1077,11 +1052,6 @@ def _reference_summary() -> Dict[str, Any]:
                 Path(str(blast_prefix) + suffix).is_file()
                 for suffix in (".pin", ".phr", ".psq")
             ) if blast_prefix else 0,
-        },
-        "diamond_database": {
-            "enabled": diamond_uniref90_enabled(),
-            "path": str(diamond_path) if diamond_path_value else None,
-            "size_bytes": diamond_size,
         },
     }
 
@@ -1310,7 +1280,6 @@ def _config_snapshot(network_config: Dict[str, Any]) -> Dict[str, Any]:
         "open_in_cytoscape": config.get("open_in_cytoscape"),
         "export_detailed_interactions": config.get("export_detailed_interactions", False),
         "blast_cache_path": config.get("blast_cache_path", ""),
-        "diamond": config.get("diamond", {}),
     }
 
 
@@ -1440,7 +1409,7 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
                  *, prepared_structures=None, prepared_contact_sources=None,
                  prepared_provenance=None, prepared_uploads=None, native_sources=None) -> RunOutputPaths:
     """Run the full single-process pipeline for a folder or explicit file list."""
-    network_config = config["networks"]
+    config_snapshot: Dict[str, Any] = {}
     start_time_total = time.time()
     started_at = datetime.now().isoformat(timespec="seconds")
     timings = PipelineTimings()
@@ -1451,19 +1420,23 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
     file_errors: dict[str, Exception] = {}
     inventory: InputInventory | None = None
     parsed_any = False
-    prepared_payloads, prepared_data, replaced_paths = [], [], set()
+    prepared_payloads, prepared_data = [], []
+    replaced_paths = {}
     selected_provenance = None
     extra_input_count = 0
 
+    _validate_output_root(web_output_dir)
     try:
-        _validate_output_root()
         if isinstance(input_path_or_filelist, list) and web_output_dir:
             raise InputValidationError(
                 "WEB_OUTPUT_UNAVAILABLE_FOR_FILE_LIST",
                 "Web output requires a folder-based run.",
             )
         _validate_analysis_config()
-        network_annotation_config()
+        network_config = config["networks"]
+        # A failed preflight has no effective settings to publish. Never
+        # serialize unvalidated values or re-run validation while reporting.
+        config_snapshot = _config_snapshot(network_config)
         file_paths = discover_input_files(input_path_or_filelist, allow_empty=prepared_structures is not None)
         _validate_web_reference_manifest(web_output_dir)
         if web_output_dir:
@@ -1471,7 +1444,6 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
             reserve_web_output_directory(web_output_dir)
             web_output_reserved = True
         inventory = inspect_input_files(file_paths, errors_by_path=file_errors)
-        _combined_graph_limits()
         preflight_identities = _preflight_structure_identities(file_paths, inventory, errors_by_path=file_errors)
         payloads = []
         if prepared_structures is not None:
@@ -1518,7 +1490,7 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
                     ):
                         continue
                     native = upload_native[identity]
-                    replaced_paths.add(source)
+                    replaced_paths[source] = len(prepared_data)
                 else:
                     if not compatible or not matches_prepared_model(config, payload["coordinates"]):
                         raise InputValidationError("STRUCTURE_PROFILE_UNSUPPORTED", "Prepared PDB inputs require the stored model policy and radii.")
@@ -1536,9 +1508,8 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
             if len(identities) != len(set(identities)):
                 raise InputValidationError("DUPLICATE_STRUCTURE_IDENTITY", "Selected uploaded and PDB structures share an identity. Remove the duplicate selection.")
             if prepared_payloads:
-                selected_provenance = dict(original_provenance)
-                used = {payload["structure_identity"]["canonical_id"] for payload in prepared_payloads}
-                selected_provenance["entries"] = [entry for entry in original_provenance["entries"] if entry["pdb_id"] in used]
+                selected_provenance = dict(original_provenance, entries=[])
+                provenance_by_id = {entry["pdb_id"]: entry for entry in original_provenance["entries"]}
         if prepared_provenance is not None and not payloads:
             raise InputValidationError("INVALID_STRUCTURE_FACTS", "Prepared provenance requires prepared structures.")
         _validate_required_reference_files()
@@ -1573,11 +1544,32 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
         }
         expanded_sizes = dict(zip(file_paths, inventory.effective_expanded_file_sizes))
         maximum_expanded_bytes = _resource_limits()["max_single_input_expanded_bytes"]
-        for processing_batches, batch_paths in enumerate(
-            create_processing_batches(file_paths, inventory),
-            start=1,
-        ):
-            batch_paths = [path for path in batch_paths if path not in file_errors and path not in replaced_paths]
+        def append_prepared(indices):
+            from .structure_analysis import _analyze_prepared_batch
+
+            group = [prepared_data[i] for i in indices]
+            selected_provenance["entries"].extend(
+                provenance_by_id[structure["structure_identity"]["canonical_id"]] for structure in group
+            )
+            _register_unique_chain_ids(group, seen_chain_ids)
+            results.extend(_analyze_prepared_batch(
+                [prepared_payloads[i] for i in indices], group, output_paths,
+                prepared_contact_sources, detailed_interaction_budget, timings, run_queries=run_queries,
+            ))
+            combined_data.extend(group)
+
+        # Spend the shared CSV budget in upload order. Consecutive hits
+        # still share one annotation batch, without re-reading coordinates.
+        batches = (
+            (reused, list(paths))
+            for batch in create_processing_batches(file_paths, inventory)
+            for reused, paths in groupby(batch, key=replaced_paths.__contains__)
+        )
+        for processing_batches, (reused, batch_paths) in enumerate(batches, start=1):
+            if reused:
+                append_prepared([replaced_paths[path] for path in batch_paths])
+                continue
+            batch_paths = [path for path in batch_paths if path not in file_errors]
             if not batch_paths:
                 continue
             batch_bytes = sum(Path(path).stat().st_size for path in batch_paths)
@@ -1688,14 +1680,10 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
             del batch_data
             gc.collect()
 
-        if prepared_data:
-            from .structure_analysis import _analyze_prepared_batch
-            _register_unique_chain_ids(prepared_data, seen_chain_ids)
-            results.extend(_analyze_prepared_batch(prepared_payloads, prepared_data, output_paths,
-                                                   prepared_contact_sources, detailed_interaction_budget, timings,
-                                                   run_queries=run_queries))
-            combined_data.extend(prepared_data)
-        del run_queries
+        if extra_input_count:
+            reused_indices = set(replaced_paths.values())
+            append_prepared([i for i in range(len(prepared_data)) if i not in reused_indices])
+        run_queries.clear()
 
         if not combined_data:
             if parsed_any:
@@ -1749,7 +1737,7 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
             output_paths.manifest_file,
             input_files=[value["file_path"] for value in combined_data],
             output_paths=output_paths,
-            config_snapshot=_config_snapshot(network_config),
+            config_snapshot=config_snapshot,
             status="success",
             started_at=started_at,
             finished_at=finished_at,
@@ -1767,24 +1755,25 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
             structure_inputs=_structure_input_summary(combined_data),
         )
         write_run_summary(output_paths)
+        logger.info("Analysis finished in %.1f seconds", total_time)
+        gc.collect()
         if web_output_dir:
             collect_web_outputs(
                 output_paths,
                 web_output_dir,
                 web_output_prepared=True,
             )
-        logger.info("Run finished successfully in %.1f seconds", total_time)
         return output_paths
     except (Exception, KeyboardInterrupt) as exc:
         failure = InputValidationError("RUN_INTERRUPTED", "Run interrupted by user.") if isinstance(exc, KeyboardInterrupt) else exc
         logger.error("Run failed: %s", failure)
         try:
-            base_output_path = str(config.get("output_path") or "").strip()
+            base_output_path = str(config.get("output_path") or "")
             if not isinstance(input_path_or_filelist, list) and base_output_path:
                 output_paths = write_failed_run_manifest(
                     base_output_path,
                     input_path=str(input_path_or_filelist),
-                    config_snapshot=_config_snapshot(network_config),
+                    config_snapshot=config_snapshot,
                     error=failure,
                     started_at=started_at,
                     output_paths=output_paths,
@@ -1800,9 +1789,6 @@ def run_pipeline(input_path_or_filelist: Union[str, List[str]], web_output_dir: 
                         web_output_prepared=web_output_reserved,
                     )
         except Exception as report_error:
-            if not isinstance(exc, KeyboardInterrupt):
-                raise
-            logger.warning("Could not write interruption report: %s", report_error)
-        raise
-    finally:
+            logger.warning("Could not write failure report: %s", report_error)
         gc.collect()
+        raise

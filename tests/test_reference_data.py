@@ -223,11 +223,20 @@ def test_repeated_lookup_preserves_universal_newlines_and_quoted_tsv(tmp_path):
     assert load_sifts_segments(str(mapping), ("2xyz",))["2xyz_B"][0]["res_beg"] == "first\nsecond"
 
 
-def test_indexed_fasta_ignores_invalid_utf8_like_the_streaming_reader(tmp_path):
+def test_invalid_utf8_cannot_turn_into_a_chain_or_accession(tmp_path):
+    import pytest
+    from pdb2net.reference_data import load_pdb_fasta
+
     fasta = tmp_path / "input.fa"
     fasta.write_bytes(b">1abc_A first\nACD\n\xff>2xyz_B second\nGG\n")
-    assert load_pdb_fasta_headers(str(fasta), ("1abc",))
-    assert load_pdb_fasta_headers(str(fasta), ("2xyz",)) == {"2xyz_B": {"info": "second"}}
+    sifts = tmp_path / "mapping.tsv"
+    sifts.write_bytes(b"1abc\tA\tP12345\n2xyz\tB\tQ99\xff999\n")
+    with pytest.raises(UnicodeDecodeError):
+        load_pdb_fasta(str(fasta))
+    for reader, source in ((load_pdb_fasta_headers, fasta), (load_sifts_segments, sifts)):
+        for selection in (("1abc",), ("2xyz",), None):
+            with pytest.raises(UnicodeDecodeError):
+                reader(str(source), selection)
 
 
 def test_uniprot_name_keys_only_fold_complete_accessions(tmp_path):

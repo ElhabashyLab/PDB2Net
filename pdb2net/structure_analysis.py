@@ -7,14 +7,13 @@ import time
 
 from . import __version__, pipeline
 from .config_loader import activate_config, config as active_config
-from .coordinates import matches_prepared_model, model_policy, select_coordinates
-from .contact_atoms import contact_views, count_contacts, unique_contacts
+from .coordinates import PlacedResidues, matches_prepared_model, model_policy, select_coordinates
+from .contact_atoms import contact_views, count_contacts, iter_contact_rows
 from .detailed_results_exporter import export_detailed_interactions
 from .distances import chain_pairs, select_interaction
 from .file_parser import input_file_signature, read_validated_structure_bytes
 from .input_contract import InputValidationError
 from .native_sources import native_source_record, _native_sources_from_verified_bytes
-from .network_annotations import network_annotation_config
 from .outputs import (
     collect_generated_outputs, collect_web_outputs, create_run_output_paths,
     reserve_web_output_directory, write_failed_run_manifest, write_run_manifest,
@@ -157,14 +156,24 @@ def prepare_structure(source, profile=None, contact_sink=None, *, native_source_
     if len(structure["atom_data"]) > MAX_CHAINS:
         raise InputValidationError("STRUCTURE_FACTS_LIMIT_EXCEEDED", "Too many chains to prepare.")
     chains = []
+    by_selection = {}
     for raw in structure["atom_data"]:
+        # Placement changes coordinates only. The source already contains
+        # exactly the selected residues, including partial chains.
+        if isinstance(raw["residues"], PlacedResidues):
+            raw = dict(raw, residues=raw["residues"].source)
         chain = {key: raw[key] for key in CHAIN_FIELDS if key in raw}
         if "assembly_id" in raw:
             chain.update(assembly_id=raw["assembly_id"], source_chain_id=raw["source_chain_id"], operator=raw["operator"])
-        aa, nt = count_polymer_lengths(raw["residues"])
-        chain.update(structure_sequence=extract_sequence_from_parsed_data(raw),
-                     structure_molecule_type=classify_molecule_type(raw), aa_len=aa, nt_len=nt,
-                     embedded_annotations=raw.get("embedded_annotations", {}))
+        # All selected lists stay alive until contact_views releases them.
+        # Only copies of the very same list share these structural properties.
+        selection = id(raw["residues"])
+        if selection not in by_selection:
+            aa, nt = count_polymer_lengths(raw["residues"])
+            by_selection[selection] = dict(structure_sequence=extract_sequence_from_parsed_data(raw),
+                                           structure_molecule_type=classify_molecule_type(raw),
+                                           aa_len=aa, nt_len=nt)
+        chain.update(by_selection[selection], embedded_annotations=raw.get("embedded_annotations", {}))
         chains.append(chain)
     atoms, ca = contact_views(structure["atom_data"], prepare=True)
     pairs = []
@@ -181,9 +190,8 @@ def prepare_structure(source, profile=None, contact_sink=None, *, native_source_
             raise InputValidationError("STRUCTURE_FACTS_LIMIT_EXCEEDED", "Too many contact candidates to prepare.")
         if contact_sink is not None:
             emitted = 0
-            for atom_a, atom_b, distance in unique_contacts(atoms[a], atoms[b], profile["all_atoms_radius"]):
-                contact_sink([a, b, atom_a.site[0], atom_a.site[1], atom_a.residue, atom_a.atom_name,
-                              atom_b.site[0], atom_b.site[1], atom_b.residue, atom_b.atom_name, distance])
+            for row in iter_contact_rows(atoms, a, b, profile["all_atoms_radius"]):
+                contact_sink(row)
                 emitted += 1
             if emitted != all_count:
                 raise InputValidationError("CONTACT_COUNT_MISMATCH", "Detailed contacts differ from measured counts.")
@@ -218,11 +226,13 @@ def analyze_prepared(structures, config, output_paths=None, contact_sources=None
     start = time.monotonic()
     reserved = attempted = False
     timings = pipeline.PipelineTimings()
+    pipeline._validate_output_root(web_output_dir, output_paths)
+    config_snapshot = {}
     try:
-        pipeline._validate_output_root()
         pipeline._validate_analysis_config()
+        config_snapshot = pipeline._config_snapshot(active_config["networks"])
         pipeline._validate_web_reference_manifest(web_output_dir)
-        annotation_config = network_annotation_config()
+        annotation_config = config_snapshot["network_annotations"]
         profile = geometry_profile()
         if (model_policy(active_config) not in ("auto", "first")
                 or any(active_config["distance_thresholds"][k] != profile[k] for k in ("ca_radius", "all_atoms_radius"))):
@@ -231,7 +241,6 @@ def analyze_prepared(structures, config, output_paths=None, contact_sources=None
             attempted = True
             reserve_web_output_directory(web_output_dir)
             reserved = True
-        pipeline._combined_graph_limits()
         pipeline._validate_required_reference_files()
         limits = pipeline._resource_limits()
         payloads, materialized, seen = [], [], set()
@@ -276,7 +285,7 @@ def analyze_prepared(structures, config, output_paths=None, contact_sources=None
         write_runtime_analysis(output_paths.log_file, timings.as_dict(), total)
         write_run_manifest(
             output_paths.manifest_file, input_files=[s["file_path"] for s in materialized], output_paths=output_paths,
-            config_snapshot=pipeline._config_snapshot(active_config["networks"]), status="success",
+            config_snapshot=config_snapshot, status="success",
             started_at=started, finished_at=datetime.now().isoformat(timespec="seconds"), total_time=total,
             generated_outputs=generated,
             extra_counts={"structures": len(payloads), "chains": sum(len(s["atom_data"]) for s in materialized),
@@ -293,15 +302,13 @@ def analyze_prepared(structures, config, output_paths=None, contact_sources=None
         return output_paths
     except (Exception, KeyboardInterrupt) as exc:
         failure = InputValidationError("RUN_INTERRUPTED", "Run interrupted by user.") if isinstance(exc, KeyboardInterrupt) else exc
-        base_output_path = str(active_config.get("output_path") or "").strip()
-        if base_output_path:
-            try:
-                output_paths = write_failed_run_manifest(base_output_path, input_path="prepared",
-                                                        config_snapshot=pipeline._config_snapshot(active_config.get("networks", {})),
-                                                        error=failure, started_at=started, output_paths=output_paths)
-                if web_output_dir and (reserved or not attempted):
-                    collect_web_outputs(output_paths, web_output_dir, web_output_prepared=reserved)
-            except Exception:
-                if not isinstance(exc, KeyboardInterrupt):
-                    raise
+        try:
+            output_paths = write_failed_run_manifest(
+                active_config["output_path"], input_path="prepared", config_snapshot=config_snapshot,
+                error=failure, started_at=started, output_paths=output_paths,
+            )
+            if web_output_dir and (reserved or not attempted):
+                collect_web_outputs(output_paths, web_output_dir, web_output_prepared=reserved)
+        except Exception as report_error:
+            pipeline.logger.warning("Could not write failure report: %s", report_error)
         raise

@@ -1,32 +1,24 @@
+import csv
 import json
 import math
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
+import networkx as nx
 import pandas as pd
 import pytest
 
 from pdb2net.cytoscape import generate_nodes_from_atom_data
-from pdb2net.cx2_export import (
-    CX2_DECLARATION_SCOPES,
-    CX2_HEADER,
-    CX2_REQUIRED_ASPECT_ORDER,
-    CX2_SUCCESS_STATUS,
-    export_cx2_headless,
-)
-from pdb2net.detailed_results_exporter import (
-    DETAILED_INTERACTION_COLUMNS,
-    DETAILED_INTERACTION_FILENAME_SUFFIX,
-    export_detailed_interactions,
-)
+from pdb2net.cx2_export import export_cx2_headless
+from pdb2net.detailed_results_exporter import export_detailed_interactions
 from pdb2net.artifact_names import (
     MAX_ARTIFACT_STEM_BYTES,
     PORTABLE_ARTIFACT_STEM_SEMANTICS_ID,
     portable_artifact_stem,
 )
-from pdb2net.distances import (
-    ALLOWED_INTERACTION_TYPES,
-)
+from pdb2net.input_contract import InputValidationError
+from pdb2net.outputs import _cx2_counts
 from pdb2net.visual_style import get_network_visual_profile
+from reference_oracle import CONTACT_CSV_COLUMNS
 
 
 def _aspect_map(cx: list[dict]) -> dict[str, list]:
@@ -47,6 +39,7 @@ def test_detailed_interactions_csv_columns_are_stable(tmp_path: Path) -> None:
         "atom_data": [
             {
                 "chain_id": "A",
+                "unique_chain_id": "TST1:A",
                 "uniprot_id": "PAAAAA",
                 "residues": [
                     {
@@ -58,6 +51,7 @@ def test_detailed_interactions_csv_columns_are_stable(tmp_path: Path) -> None:
             },
             {
                 "chain_id": "B",
+                "unique_chain_id": "TST1:B",
                 "uniprot_id": "PBBBBB",
                 "residues": [
                     {
@@ -81,12 +75,37 @@ def test_detailed_interactions_csv_columns_are_stable(tmp_path: Path) -> None:
     export_detailed_interactions(structure_data, interactions, str(tmp_path))
 
     out_file = tmp_path / "TST1_detailed_interactions.csv"
-    df = pd.read_csv(out_file)
-    assert list(df.columns) == list(DETAILED_INTERACTION_COLUMNS)
-    assert set(df["Interaction_Type"]).issubset(ALLOWED_INTERACTION_TYPES)
-    assert out_file.name == portable_artifact_stem(
-        f"TST1{DETAILED_INTERACTION_FILENAME_SUFFIX}"
-    ) + ".csv"
+    with out_file.open(encoding="utf-8", newline="") as stream:
+        assert list(csv.reader(stream)) == [
+            list(CONTACT_CSV_COLUMNS),
+            ["TST1", "A", "1:ALA", "CA", "B", "2:GLY", "CA", "1.0", "PAAAAA", "PBBBBB", "Protein-Protein"],
+        ]
+
+
+def test_network_csv_text_escapes_are_reversible_and_specific_to_csv(tmp_path):
+    protected = [
+        "+A", "'+A", "''", "\tA", "\rA", "\nA", " =1", "-2", "@A", "＝A", "　＋A", "\u0085－A",
+        "\ufeff\u00a0\u2007\u2028\u2029\u202f\u205f\u1680＠A",
+    ]
+    plain = ["", "A", " A", " 'A", 'A,"B"', "B\r\nC", "A+B"]
+    names = protected + plain
+    nodes = pd.DataFrame([{"id": f"{i:02d}", "name": name, "score": -2} for i, name in enumerate(names)])
+    edges = pd.DataFrame([{"source": "00", "target": "01", "+A": "'+A", "'+A": "+A"}])
+    export_cx2_headless("Text", str(tmp_path), nodes, edges, {}, {"00": {"x": -2.5}},
+                        formats=["csv", "cx2", "graphml"])
+    with (tmp_path / "Text_nodes.csv").open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    encoded = [row["name"] for row in rows]
+    assert encoded == ["'" + name for name in protected] + plain
+    assert [value.removeprefix("'") for value in encoded] == names
+    assert (rows[0]["x"], rows[0]["score"]) == ("-2.5", "-2")
+    with (tmp_path / "Text_edges.csv").open(encoding="utf-8", newline="") as stream:
+        edge, = csv.DictReader(stream)
+    assert (edge["'+A"], edge["''+A"]) == ("''+A", "'+A")
+    aspects = _aspect_map(json.loads((tmp_path / "Text.cx2").read_text(encoding="utf-8")))
+    assert [n["v"]["name"] for n in aspects["nodes"]] == names
+    graph = nx.read_graphml(tmp_path / "Text.graphml")
+    assert [graph.nodes[f"n{i}"].get("name", "") for i in range(len(names))] == names
 
 
 def test_headless_cx2_uses_only_native_inline_attributes_and_layout(tmp_path: Path) -> None:
@@ -135,12 +154,16 @@ def test_headless_cx2_uses_only_native_inline_attributes_and_layout(tmp_path: Pa
 
     cx = json.loads((tmp_path / "Mini_Network.cx2").read_text(encoding="utf-8"))
     aspects = _aspect_map(cx)
-    assert cx[0] == CX2_HEADER
-    assert [next(iter(block)) for block in cx[1:]] == list(CX2_REQUIRED_ASPECT_ORDER)
-    for aspect in ["nodes", "edges", "visualProperties"]:
-        assert aspect in aspects
+    assert cx[0] == {"CXVersion": "2.0", "hasFragments": False}
+    assert [list(block) for block in cx[1:]] == [
+        ["metaData"], ["attributeDeclarations"], ["networkAttributes"], ["nodes"],
+        ["edges"], ["visualProperties"], ["status"],
+    ]
     assert {"cartesianLayout", "edgeAttributes", "nodeAttributes"}.isdisjoint(aspects)
-    assert list(aspects["attributeDeclarations"][0]) == list(CX2_DECLARATION_SCOPES)
+    assert list(aspects["attributeDeclarations"][0]) == ["networkAttributes", "nodes", "edges"]
+    style = aspects["visualProperties"][0]
+    assert style["default"]["node"]["NODE_BORDER_OPACITY"] == 1.0
+    assert "NODE_BORDER_TRANSPARENCY" not in style["default"]["node"]
 
     assert len(aspects["nodes"]) == 2
     assert len(aspects["edges"]) == 1
@@ -162,7 +185,7 @@ def test_headless_cx2_uses_only_native_inline_attributes_and_layout(tmp_path: Pa
     metadata = {entry["name"]: entry["elementCount"] for entry in aspects["metaData"]}
     assert metadata["nodes"] == 2
     assert metadata["edges"] == 1
-    assert aspects["status"] == list(CX2_SUCCESS_STATUS)
+    assert cx[-1] == {"status": [{"error": "", "success": True}]}
     assert (tmp_path / "Mini_Network.cx2").name == portable_artifact_stem("Mini_Network") + ".cx2"
     assert {
         "semantics_id": PORTABLE_ARTIFACT_STEM_SEMANTICS_ID,
@@ -241,6 +264,72 @@ def test_artifact_stems_are_portable_bounded_and_collision_resistant() -> None:
     assert len(second.encode("utf-8")) <= MAX_ARTIFACT_STEM_BYTES
     assert first != second
     assert ":" not in first and "?" not in first
+
+
+@pytest.mark.parametrize("name", [
+    "CON.demo_detailed_interactions", "Aux.foo", "prn.bar", "LPT1.example",
+    "com9.more.dots", "+NUL.demo", pytest.param("CON." + "x" * 300, id="truncated"),
+])
+def test_artifact_stems_avoid_windows_device_names_even_before_a_dot(tmp_path, name):
+    stem = portable_artifact_stem(name)
+    assert not PureWindowsPath(f"{stem}.csv").is_reserved()
+    assert len(stem.encode("utf-8")) <= MAX_ARTIFACT_STEM_BYTES
+    assert portable_artifact_stem(stem) == stem
+    (tmp_path / f"{stem}.csv").touch()
+
+
+@pytest.mark.parametrize("value", [-1, 256, 1.5, False])
+def test_linked_border_opacity_requires_a_valid_byte(tmp_path, value):
+    nodes = pd.DataFrame({"id": ["A"], "linked_identity_border_transparency": [value]})
+    with pytest.raises(ValueError, match="border transparency"):
+        export_cx2_headless("Combined_Network_test", str(tmp_path), nodes, pd.DataFrame(), {}, {})
+
+
+@pytest.mark.parametrize("count,expected_type", [
+    (2**31 - 1, "integer"), (2**31, "long"), (2**63 - 1, "long"),
+])
+def test_cx2_integer_declarations_cover_the_whole_column(tmp_path, count, expected_type):
+    nodes = pd.DataFrame({"id": ["A", "B", "C"], "offset": [-2**63, -2**31, 1]})
+    edges = pd.DataFrame({"source": ["A", "A"], "target": ["B", "C"], "all_atoms_count": [1, count]})
+    export_cx2_headless("counts", str(tmp_path), nodes, edges, {}, {})
+    path = tmp_path / "counts.cx2"
+    aspects = _aspect_map(json.loads(path.read_text(encoding="utf-8")))
+    declarations = aspects["attributeDeclarations"][0]
+    assert declarations["nodes"]["offset"]["d"] == "long"
+    assert declarations["edges"]["all_atoms_count"]["d"] == expected_type
+    assert [edge["v"]["all_atoms_count"] for edge in aspects["edges"]] == [1, count]
+    assert _cx2_counts(path) == (3, 2)
+
+
+@pytest.mark.parametrize("value", [-2**63 - 1, 2**63])
+def test_cx2_rejects_integers_outside_signed_long(tmp_path, value):
+    nodes = pd.DataFrame({"id": ["A"], "offset": [value]})
+    with pytest.raises(ValueError, match="64-bit"):
+        export_cx2_headless("oversized", str(tmp_path), nodes, pd.DataFrame(), {}, {})
+    assert not (tmp_path / "oversized.cx2").exists()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("s", False), ("t", True), ("s", 0.0), ("t", 1.0), ("s", {}), ("t", []),
+    ("integer", 2**31), ("integer", -2**31 - 1), ("long", 2**63), ("long", -2**63 - 1),
+])
+def test_cx2_validation_rejects_invalid_endpoints_and_integer_ranges(tmp_path, field, value):
+    nodes = pd.DataFrame({"id": ["A", "B"]})
+    edges = pd.DataFrame([{"source": "A", "target": "B", "all_atoms_count": 1}])
+    export_cx2_headless("mutated", str(tmp_path), nodes, edges, {}, {})
+    path = tmp_path / "mutated.cx2"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    aspects = _aspect_map(document)
+    edge = aspects["edges"][0]
+    if field in {"s", "t"}:
+        edge[field] = value
+    else:
+        aspects["attributeDeclarations"][0]["edges"]["all_atoms_count"]["d"] = field
+        edge["v"]["all_atoms_count"] = value
+    path.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(InputValidationError) as exc:
+        _cx2_counts(path)
+    assert exc.value.code == "INVALID_CX2_ARTIFACT"
 
 
 def test_headless_export_does_not_overwrite_an_existing_artifact(tmp_path: Path) -> None:
@@ -376,7 +465,7 @@ def test_chain_nodes_include_filterable_source_metadata() -> None:
     assert node["nt_len"] == 1
 
 
-def test_chain_nodes_include_diamond_annotation_metadata() -> None:
+def test_chain_nodes_include_blast_evidence_for_noncanonical_subjects() -> None:
     nodes = generate_nodes_from_atom_data(
         [
             {
@@ -387,10 +476,10 @@ def test_chain_nodes_include_diamond_annotation_metadata() -> None:
                 "molecule_type": "Protein",
                 "molecule_name": "Example oxidase",
                 "uniprot_id": None,
-                "annotation_source": "diamond_uniref90",
-                "matched_database": "UniRef90",
-                "matched_id": "UniRef90_P12345",
-                "representative_accession": "P12345",
+                "annotation_source": "blastp_swissprot",
+                "matched_database": "Swiss-Prot",
+                "matched_id": "UPI000012345678",
+                "representative_accession": "UPI000012345678",
                 "annotation_confidence": "high",
                 "residues": [{"residue_name": "ALA"}],
             }
@@ -399,11 +488,11 @@ def test_chain_nodes_include_diamond_annotation_metadata() -> None:
     )
 
     node = nodes[0]
-    assert node["annotation_source"] == "diamond_uniref90"
-    assert node["matched_database"] == "UniRef90"
-    assert node["matched_id"] == "UniRef90_P12345"
-    assert node["representative_accession"] == "P12345"
+    assert node["annotation_source"] == "blastp_swissprot"
+    assert node["matched_database"] == "Swiss-Prot"
+    assert node["matched_id"] == "UPI000012345678"
+    assert node["representative_accession"] == "UPI000012345678"
     assert node["annotation_confidence"] == "high"
-    assert "Annotation: diamond_uniref90 / UniRef90 (high)" in node["tooltip"]
-    assert "Matched ID: UniRef90_P12345" in node["tooltip"]
-    assert "Representative accession: P12345" in node["tooltip"]
+    assert "Annotation: blastp_swissprot / Swiss-Prot (high)" in node["tooltip"]
+    assert "Matched ID: UPI000012345678" in node["tooltip"]
+    assert "Representative accession: UPI000012345678" in node["tooltip"]

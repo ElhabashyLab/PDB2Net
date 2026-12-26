@@ -8,6 +8,7 @@ import pytest
 
 from pdb2net import contact_atoms, coordinates, distances, pipeline
 from pdb2net.config_loader import activate_config, config
+from pdb2net.detailed_results_exporter import DetailedInteractionBudget
 from pdb2net.input_contract import InputValidationError
 from pdb2net.structure_analysis import analyze_prepared, prepare_structure
 from pdb2net.structure_identity import ChainIdentity
@@ -206,6 +207,131 @@ def test_streamed_boundary_is_inclusive_without_rounding(monkeypatch, radius, de
     a, b = (atoms if radius == 5 else ca).values()
     assert contact_atoms.count_contacts(a, b, radius) == expected
     assert len(list(contact_atoms.unique_contacts(a, b, radius))) == expected
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("radius", [5., 12.])
+def test_common_motion_preserves_exact_cutoffs(monkeypatch, streamed, radius):
+    if streamed:
+        monkeypatch.setattr(coordinates, "MAX_EAGER_ATOMS", 2)
+    rotate = gemmi.Transform()
+    rotate.mat.fromlist([[.6, -.8, 0.], [.8, .6, 0.], [0., 0., 1.]])
+    # (3, 4) and (7.2, 9.6) have lengths 5 and 12 before and after rotation.
+    for dx, expected in [(-.001, 1), (0., 1), (.001, 0)]:
+        for op, x, y in [(placement("shift", 3.), radius, 0.),
+                         ((frozenset("X"), "rotate", rotate), .6 * radius, .8 * radius)]:
+            a, b = residue(1, .001), residue(1, round(.001 + x + dx, 3))
+            a["atoms"][0]["coordinates"][1] = .024 if y else 0.
+            b["atoms"][0]["coordinates"][1] = round(.024 + y, 3) if y else 0.
+            # Two definitions place four atoms but share the same two source sites.
+            definitions = [(str(i), "copy", [op]) for i in (1, 2)]
+            data = expand([chain(1, [a]), chain(1, [b], "B")], definitions)
+            atoms, ca = contact_atoms.contact_views(data["atom_data"])
+            a1, b1, a2, b2 = (atoms if radius == 5 else ca).values()
+            for left, right in [(a1, b1), (a2, b2)]:
+                assert contact_atoms.count_contacts(left, right, radius) == expected
+                rows = list(contact_atoms.unique_contacts(left, right, radius))
+                assert len(rows) == expected
+                if dx == 0:
+                    assert rows[0][2] == radius
+
+
+@pytest.mark.parametrize("radius,x", [(5., .137), (12., .274)])
+def test_different_placements_recheck_source_coordinates_at_cutoff(radius, x):
+    ops = [placement("1", 0.), placement("2", radius)]
+    data = expand([chain(1, [residue(1, x)])], [("1", "copy", ops)])
+    for a, b in [contact_atoms.contact_views(data["atom_data"])[0].values(),
+                 [contact_atoms.ContactView(c) for c in data["atom_data"]]]:
+        assert contact_atoms.count_contacts(a, b, radius) == 1
+        assert [d for _, _, d in contact_atoms.unique_contacts(a, b, radius)] == [radius]
+
+
+def test_rounded_rotation_is_not_exactly_rigid():
+    rotate = gemmi.Transform()
+    # Printed coefficients describe a tiny stretch. It must not be discarded
+    # by the looser orthogonality check used to accept assembly definitions.
+    rotate.mat.fromlist([[.707107, -.707107, 0.], [.707107, .707107, 0.], [0., 0., 1.]])
+    ops = [placement("original", 0.), (frozenset("X"), "rounded", rotate)]
+    data = expand([chain(1, [residue(1, 0.)]), chain(1, [residue(1, 5.)], "B")],
+                  [("1", "copy", ops)])
+    a, a2, b, b2 = contact_atoms.contact_views(data["atom_data"])[0].values()
+    assert contact_atoms.count_contacts(a, b, 5.) == 1
+    assert contact_atoms.count_contacts(a2, b2, 5.) == 0
+    assert not list(contact_atoms.unique_contacts(a2, b2, 5.))
+
+
+def test_reuse_keeps_selection_radius_and_copy_labels_separate(monkeypatch):
+    a = chain(1, [residue(1, .001, alternative=True), residue(2, 2.)])
+    a["residues"][1]["atoms"][0]["atom_name"] = "CB"
+    b = chain(1, [residue(1, 5.001)], "B")
+    definitions = [(str(i), "copy", [placement("shift", x)]) for i, x in enumerate([3., 10.], 1)]
+    data = expand([a, b], definitions)
+    atoms, ca = contact_atoms.contact_views(data["atom_data"])
+    a1, b1, a2, b2 = atoms.values()
+    assert contact_atoms.count_contacts(a1, b1, 5.) == 2
+    abandoned = contact_atoms.unique_contacts(a1, b1, 5.)
+    next(abandoned)
+    abandoned.close()
+    assert len(list(contact_atoms.unique_contacts(a1, b1, 5.))) == 2
+    with monkeypatch.context() as patch:
+        def unexpected(*args):
+            pytest.fail("measured the same pair twice")
+        patch.setattr(contact_atoms, "_count_contacts", unexpected)
+        patch.setattr(contact_atoms, "_witnesses", unexpected)
+        assert contact_atoms.count_contacts(a2, b2, 5.) == 2
+        rows = list(contact_atoms.unique_contacts(a2, b2, 5.))
+        assert [x.coordinates[0] for x, _, _ in rows] == pytest.approx([10.401, 12.])
+        assert [x.altloc for x, _, _ in rows] == ["B", ""]
+        with pytest.raises(InputValidationError, match="DETAILED_INTERACTION_ROW_LIMIT_EXCEEDED"):
+            list(contact_atoms.unique_contacts(a2, b2, 5., budget=DetailedInteractionBudget(max_rows=1)))
+    assert contact_atoms.count_contacts(a2, b2, 4.) == 1
+    assert contact_atoms.count_contacts(a1, b2, 5.) == 0
+    assert contact_atoms.count_contacts(*list(ca.values())[:2], 5.) == 1
+
+
+@pytest.mark.parametrize("max_pairs,max_rows", [(0, 100), (1, 1), (1, 2)])
+def test_pair_cache_limits_never_truncate_rows_or_reuse_callback_lists(monkeypatch, max_pairs, max_rows):
+    monkeypatch.setattr(contact_atoms._PairCache, "MAX_PAIRS", max_pairs)
+    monkeypatch.setattr(contact_atoms._PairCache, "MAX_ROWS", max_rows)
+    sources = [chain(1, [residue(1, 0.), residue(2, 1.)]), chain(1, [residue(1, 5.)], "B")]
+    data = expand(sources, [("1", "first", [placement("op", 3.)]),
+                            ("2", "second", [placement("op", 7.)])])
+    views, _ = contact_atoms.contact_views(data["atom_data"], prepare=True)
+    a, b, c, d = views
+    for left, right in [(a, b), (c, d)]:
+        assert contact_atoms.count_contacts(views[left], views[right], 5.) == 2
+        rows = list(contact_atoms.iter_contact_rows(views, left, right, 5.))
+        assert [(r[0], r[1], r[2], r[-1]) for r in rows] == [(left, right, "1", 5.), (left, right, "2", 4.)]
+        rows[0].clear()
+    cache = views[a].template.reuse
+    assert len(cache.counts) == max_pairs
+    assert cache.row_count == (2 if max_pairs and max_rows >= 2 else 0)
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_placement_roundoff_cannot_prune_pairs_or_create_them(monkeypatch, streamed):
+    # Opposite terms cancel. The tree sees 5.025, the decimal distance is 5.
+    # At even larger offsets two distinct positions can round to the same float.
+    if streamed:
+        monkeypatch.setattr(coordinates, "MAX_CANDIDATES", 1)
+    for x, y, t, u, expected in [
+        (1_000_000_000_000_000.1, -4.9, -1e15, 0., 1),
+        (0., 7., 1e17, 1e17, 0),
+        (0., -10., 1e17, 1e17 + 16., 0),
+    ]:
+        ops = [placement("1", t, labels="X"), placement("2", u, labels="Y")]
+        definitions = [("1", "copy", ops)]
+        if streamed:
+            # The second distant pair forces the shared spatial budget.
+            definitions.append(("2", "far", [ops[0], placement("3", -1e18, labels="Y")]))
+        data = expand([chain(1, [residue(1, x)]), chain(1, [residue(1, y, "Y")], "B")], definitions)
+        views, _ = contact_atoms.contact_views(data["atom_data"])
+        if streamed:
+            assert len(list(distances.chain_pairs(data["atom_data"], views, 5., spatial_budget=1))) == 1
+        a, b = list(views.values())[:2]
+        assert contact_atoms.count_contacts(a, b, 5.) == expected
+        assert len(list(contact_atoms.unique_contacts(a, b, 5.,
+                        budget=DetailedInteractionBudget(max_rows=expected)))) == expected
 
 
 def test_work_limit_counts_all_independent_assemblies(monkeypatch):

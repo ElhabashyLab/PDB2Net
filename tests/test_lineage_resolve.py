@@ -48,9 +48,9 @@ def test_explicit_taxonomy_cannot_silently_disappear(tmp_path, monkeypatch):
     assert configured_taxonomy() is None
 
 
-def row(acc="P12345", taxid=3, *, identical=100, end=100, pid=100, bits=220):
+def row(acc="P12345", taxid=3, *, identical=100, end=100, bits=220):
     title = f"Test OS=Species OX={taxid} GN=ABC" if taxid else "Test without source"
-    return f"query\tsp|{acc}|TEST\t{pid}\t100\t1\t{end}\t100\t{end}\t1e-70\t{bits}\t{title}\t{identical}"
+    return f"query\tsp|{acc}|TEST\t{identical}\t100\t1\t{end}\t100\t{end}\t1e-70\t{bits}\t{title}\t{identical}"
 
 
 def decide(taxonomy, rows, *, source=5, sequence="A" * 100):
@@ -74,34 +74,131 @@ def test_exact_competition_precedes_quality_and_prevents_fallback(taxonomy):
 
 
 def test_observed_denominator_and_no_runner_up_after_veto(taxonomy):
-    assert decide(taxonomy, [row(identical=76, end=80, pid=76)]).hit
-    assert decide(taxonomy, [row(identical=75, end=80, pid=99)]).reason == "observed_identity_below95"
+    assert decide(taxonomy, [row(identical=76, end=80)]).hit
+    assert decide(taxonomy, [row(identical=75, end=80)]).reason == "observed_identity_below95"
     rows = [row(taxid=4, identical=99), row("Q99999", 3, identical=99, bits=150)]
     assert decide(taxonomy, rows).reason == "incompatible_native_lineage"
     assert decide(taxonomy, rows, source=None).hit.accession == "P12345"
 
 
-@pytest.mark.parametrize("bad", [row().rsplit("\t", 1)[0], row(identical=101), row(end=0)])
-def test_bad_blast_fields_are_errors(monkeypatch, bad):
+@pytest.mark.parametrize("identical", [95, 99])
+@pytest.mark.parametrize("unknown", [False, True])
+def test_equal_top_rank_requires_one_known_matching_lineage(taxonomy, identical, unknown):
+    sequence = ("X" if unknown else "A") + "A" * 99
+    for first, second in [("P12345", "Q99999"), ("Q99999", "P12345")]:
+        one = row(first, 4, identical=identical)
+        two = row(second, 3, identical=identical)
+        for rows in ([one, two], [two, one]):
+            assert decide(taxonomy, rows, source=8, sequence=sequence).hit.accession == second
+            assert decide(taxonomy, rows, source=4, sequence=sequence).hit.accession == first
+            assert decide(None, rows, sequence=sequence).hit is None
+            for source in (None, 2, 32630):
+                assert decide(taxonomy, rows, source=source, sequence=sequence).hit is None
+            for rival in (None, 1, 1234567, 32630, 5):
+                assert decide(taxonomy, [*rows, row("P11111", rival, identical=identical)],
+                              sequence=sequence).hit is None
+
+
+def test_exact_tie_never_promotes_a_lower_rank_or_relaxes_identity(taxonomy):
+    rows = [row("P12345", 4, identical=97), row("Q99999", 4, identical=97)]
+    lower = row("P11111", 5, identical=97, bits=219)
+    assert decide(taxonomy, [*rows, lower]).hit is None
+    # A slightly lower bitscore is outside the tied set even for the same organism.
+    rows[1] = row("Q99999", 5, identical=97)
+    assert decide(taxonomy, [*rows, lower]).hit.accession == "Q99999"
+    poor = [row("P12345", 4, identical=94), row("Q99999", 5, identical=94)]
+    assert decide(taxonomy, poor).reason == "observed_identity_below95"
+    assert decide(taxonomy, [rows[0], row("Q99999", 5, identical=96)]).hit is None
+    assert decide(taxonomy, [rows[0], rows[1].replace("1e-70", "1e-69")]).hit is None
+
+
+@pytest.mark.parametrize("use_qcovs", [True, False])
+def test_tied_accession_must_pass_on_its_own_alignment(taxonomy, use_qcovs):
+    # Both alignments have 90% BLAST identity. Only the second has at least
+    # 95% identical residues over the observed 100-position query span.
+    coverage = "\t100" if use_qcovs else ""
+    records = [
+        f"q\tsp|P12345|ONE\t90\t100\t1\t100\t100{coverage}\t1e-60\t200\tOne OX=3\t90",
+        f"q\tsp|Q99999|TWO\t90\t110\t1\t100\t100{coverage}\t1e-60\t200\tTwo OX=4\t99",
+    ]
+    seq = "A" * 100
+    for order in (records, records[::-1]):
+        data = matcher._parse_alignments(seq, order, use_qcovs=use_qcovs)
+        hit = matcher._lineage_resolve(seq, data, source_taxid=4, taxonomy=taxonomy, use_qcovs=use_qcovs).hit
+        assert (hit.accession, hit.title) == ("Q99999", "Two OX=4")
+        rejected = matcher._lineage_resolve(seq, data, source_taxid=3, taxonomy=taxonomy, use_qcovs=use_qcovs)
+        assert rejected.reason == "observed_identity_below95"
+
+
+@pytest.mark.parametrize("use_qcovs", [True, False])
+@pytest.mark.parametrize(("length", "nident", "pid", "reason"), [
+    (101, 100, "99.010", "unique_full_observed_match"),  # Query gap.
+    (100, 95, "95.000", "observed_identity95"),
+    (192, 99, "51.562", "observed_identity95"),  # 51.5625 can round either way.
+    (192, 99, "51.563", "observed_identity95"),
+])
+def test_blast_identity_uses_rounded_alignment_percent_and_exact_counts(use_qcovs, length, nident, pid, reason):
+    coverage = "\t100" if use_qcovs else ""
+    record = f"query\tP12345\t{pid}\t{length}\t1\t100\t100{coverage}\t1e-60\t200\tTest\t{nident}"
+    sequence = "A" * 100
+    data = matcher._parse_alignments(sequence, [record], use_qcovs=use_qcovs)
+    outcome = matcher._lineage_resolve(sequence, data, source_taxid=None, taxonomy=None, use_qcovs=use_qcovs)
+    assert outcome.reason == reason and outcome.hit.pident == float(pid)
+
+
+@pytest.mark.parametrize(("end", "coverage"), [(141, 99), (71, 100)])
+def test_blast_subject_coverage_can_round_down_or_cover_multiple_hsps(end, coverage):
+    record = f"query\tP12345\t100\t{end}\t1\t{end}\t142\t{coverage}\t1e-60\t200\tTest\t{end}"
+    assert matcher._parse_alignments("A" * 142, [record], use_qcovs=True)[0].rank[2] == coverage / 100
+
+
+@pytest.mark.parametrize(("column", "bad"), [
+    (1, ""), (1, "sp||TEST"), (2, "33.333"), (2, "99.999"), (3, "bad"), (3, "1"),
+    (5, "0"), (6, "99"), (7, "99"), (8, "-1"), (9, "-1"), (9, "nan"),
+    (11, "101"), (11, None), (11, "100\textra"),
+])
+def test_bad_blast_fields_are_errors_without_cache_write(tmp_path, monkeypatch, column, bad):
+    fields = row().split("\t")
+    if bad is None:
+        fields.pop(column)
+    else:
+        fields[column] = bad
+    calls = []
+
     def run(_self, args, *, tool):
-        Path(args[args.index("-out") + 1]).write_text(bad + "\n")
+        calls.append(tool)
+        Path(args[args.index("-out") + 1]).write_text("\t".join(fields) + "\n")
         return subprocess.CompletedProcess(args, 0)
 
     monkeypatch.setattr(matcher.SearchProcesses, "run", run)
-    with pytest.raises(matcher.SequenceSearchError, match="BLASTP"):
-        matcher._run_blastp_swissprot_search("A" * 100)
+    monkeypatch.setattr(matcher, "_CACHE_ENABLED", True)
+    monkeypatch.setattr(matcher, "_CACHE_CONN", None)
+    monkeypatch.setattr(matcher, "_CACHE_DB_SIG", None)
+    monkeypatch.setitem(matcher.config, "blast_cache_path", str(tmp_path / "cache.sqlite"))
+    monkeypatch.setitem(matcher.config, "blast_db_path", str(tmp_path))
+    chain = {"chain_id": "A", "structure_sequence": "A" * 100, "molecule_type": "Protein"}
+    try:
+        with pytest.raises(matcher.SequenceSearchError, match="BLASTP"):
+            matcher.parallel_blast_search([{"pdb_id": "TEST", "atom_data": [chain]}])
+        assert calls == ["BLASTP"]
+        assert matcher._CACHE_CONN.execute("SELECT COUNT(*) FROM blast_cache").fetchone() == (0,)
+    finally:
+        if matcher._CACHE_CONN is not None:
+            matcher._CACHE_CONN.close()
 
 
-def test_search_once_decide_per_context_and_cache_both_outcomes(tmp_path, monkeypatch, taxonomy):
+@pytest.mark.parametrize("identical", [100, 97])
+def test_search_once_decide_per_context_and_cache_both_outcomes(tmp_path, monkeypatch, taxonomy, identical):
     previous = copy.deepcopy(dict(matcher.config))
     cfg = dict(previous, taxonomy_path=str(tmp_path), blast_cache_path=str(tmp_path / "cache.sqlite"),
-               diamond={"enabled": False}, blast_db_path=str(tmp_path / "db"))
+               blast_db_path=str(tmp_path / "db"))
     calls = []
 
     def search(_self, args, *, tool):
         assert "nident" in args[args.index("-outfmt") + 1].split()
         calls.append(Path(args[args.index("-query") + 1]).read_text())
-        Path(args[args.index("-out") + 1]).write_text(row() + "\n" + row("Q99999", 4) + "\n")
+        records = [row(identical=identical), row("Q99999", 4, identical=identical)]
+        Path(args[args.index("-out") + 1]).write_text("\n".join(records) + "\n")
         return subprocess.CompletedProcess(args, 0)
 
     def annotate():
@@ -112,7 +209,8 @@ def test_search_once_decide_per_context_and_cache_both_outcomes(tmp_path, monkey
         data = [{"pdb_id": "1ABC", "file_path": "1abc.cif", "atom_data": chains}]
         matcher.parallel_blast_search(data)
         assert chains[0]["lineage_check"] == "compatible"
-        assert chains[0]["alignment_identity_percent"] == chains[0]["query_coverage_percent"] == 100
+        assert chains[0]["alignment_identity_percent"] == identical
+        assert chains[0]["query_coverage_percent"] == 100
         assert chains[0]["search_evalue"] == 1e-70
         assert "alignment_identity_percent" not in chains[2]
         return [c.get("uniprot_id") for c in chains], pipeline._annotation_summary(data)["swissprot"]
@@ -124,16 +222,24 @@ def test_search_once_decide_per_context_and_cache_both_outcomes(tmp_path, monkey
         geometry = profile_id()
         ids, summary = annotate()
         assert ids == ["P12345", "Q99999", None, "P12345"]
-        assert summary["decisions"] == {"unique_full_observed_match": 3, "multiple_full_observed_matches": 1}
+        assert summary["selection_policy"]["version"] == 6
+        if identical == 100:
+            assert summary["decisions"] == {"unique_full_observed_match": 3, "multiple_full_observed_matches": 1}
+        else:
+            assert summary["decisions"] == {"observed_identity95": 3, "baseline_abstention": 1}
         assert summary["queries_with_native_lineage"] == 3 and summary["queries_without_native_lineage"] == 1
         assert summary["taxonomy_sha256"] == taxonomy.generation
         config_loader.activate_config(cfg)
         assert annotate() == (ids, summary)
         assert calls == [">query\n" + "A" * 100 + "\n"]
+        cfg["blastp_executable"] = str(tmp_path / "different-blastp")
+        config_loader.activate_config(cfg)
+        assert annotate() == (ids, summary)
+        assert len(calls) == 2 and profile_id() == geometry
         (tmp_path / "merged.json").write_text('{"8":4}')
         config_loader.activate_config(cfg)
         changed, updated = annotate()
-        assert changed[0] == "Q99999" and len(calls) == 2
+        assert changed[0] == "Q99999" and len(calls) == 3
         assert updated["taxonomy_sha256"] != summary["taxonomy_sha256"] and profile_id() == geometry
     finally:
         if matcher._CACHE_CONN is not None:
@@ -216,7 +322,55 @@ SOURCE    MOL_ID: 2; EXPRESSION_SYSTEM_TAXID: 562;
 SOURCE   2 MOL_ID: 1; ORGANISM_TAXID: 9606; EXPRESSION_SYSTEM_TAXID: 562;
 SOURCE   3 MOL_ID: 3; ORGANISM_TAXID: 9606, 562;
 SOURCE   4 MOL_ID: 4; ORGANISM_TAXID: 9606; SYNTHETIC: YES;
-""") == {"A": 9606, "B": 9606}
+""") == {"A": 9606, "B": 9606, "E": 9606}
+
+
+def test_synthetic_pdb_and_mmcif_agree_on_explicit_origin_only(taxonomy):
+    pdb = pdb_native_taxids("""COMPND    MOL_ID: 1; CHAIN: A; MOL_ID: 2; CHAIN: B;
+COMPND   2 MOL_ID: 3; CHAIN: C; MOL_ID: 4; CHAIN: D;
+SOURCE    MOL_ID: 1; SYNTHETIC: YES; ORGANISM_TAXID: 5;
+SOURCE   2 EXPRESSION_SYSTEM_TAXID: 4;
+SOURCE   3 MOL_ID: 2; SYNTHETIC: YES; EXPRESSION_SYSTEM_TAXID: 4;
+SOURCE   4 MOL_ID: 3; SYNTHETIC: YES; ORGANISM_TAXID: 5, 4;
+SOURCE   5 MOL_ID: 4; SYNTHETIC: YES; ORGANISM_TAXID: 32630;
+""")
+    block = gemmi.cif.read_string("""data_synthetic
+loop_
+_entity_poly.entity_id
+_entity_poly.pdbx_strand_id
+1 A
+2 B
+3 C
+4 D
+loop_
+_pdbx_entity_src_syn.entity_id
+_pdbx_entity_src_syn.ncbi_taxonomy_id
+1 5
+2 ?
+3 5
+3 4
+4 32630
+""").sole_block()
+    assert pdb == mmcif_native_taxids(block) == {"A": 5, "D": 32630}
+    hits = [row("P12345", 5), row("Q99999", 4)]
+    assert decide(taxonomy, hits, source=pdb["A"]).hit.accession == "P12345"
+    for chain in "BCD":
+        assert decide(taxonomy, hits, source=pdb.get(chain)).reason == "multiple_full_observed_matches"
+
+
+def test_synthetic_pdb_preserves_native_origin_in_preparation_and_upload(tmp_path):
+    original = Path(__file__).parent / "fixtures/core_reference/structures/4hhb.pdb"
+    payload = original.read_bytes().replace(b"ORGANISM_TAXID: 9606;", b"SYNTHETIC: YES; ORGANISM_TAXID: 9606;")
+    path = tmp_path / original.name
+    path.write_bytes(payload)
+    emitted = []
+    facts = prepare_structure(path, native_source_sink=emitted.append)
+    record = prepare_native_sources(payload, facts)
+    assert emitted == [record]
+    assert record["taxids"] == dict.fromkeys("ABCD", 9606)
+    upload = {}
+    assert reusable_upload(path, facts, matcher.config, native_sources=upload)
+    assert upload == {record["pdb_id"]: record}
 
 
 @pytest.mark.parametrize(("name", "expected"), [("4hhb.pdb", 9606), ("1a8o.cif", 11676)])

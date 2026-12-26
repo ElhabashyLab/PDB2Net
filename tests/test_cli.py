@@ -59,7 +59,6 @@ def test_capabilities_json_reports_stable_server_contracts(capsys) -> None:
             "headless_cx2",
             "detailed_interactions",
             "embedded_sifts",
-            "diamond_uniref90",
             "prepared_structure_analysis",
             "mixed_structure_analysis",
             "biological_assemblies",
@@ -84,26 +83,19 @@ def test_capabilities_are_configuration_free(tmp_path: Path) -> None:
     assert json.loads(result.stdout)["capabilities_schema_version"] == "4"
 
 
-def test_run_help_includes_backend_output_option(capsys) -> None:
+def test_run_help_includes_local_formats_and_backend_output_requirements(capsys, monkeypatch) -> None:
+    monkeypatch.setenv("COLUMNS", "100")
     with pytest.raises(SystemExit) as exc_info:
         main(["run", "--help"])
 
     assert exc_info.value.code == 0
     captured = capsys.readouterr()
+    words = captured.out.replace(",", " ").split()
+    for extension in (".pdb", ".ent", ".cif", ".mmcif"):
+        assert extension in words
+        assert extension + ".gz" in words
     assert "--web-output-dir" in captured.out
-
-
-def test_run_help_includes_optional_diamond_flags(capsys) -> None:
-    with pytest.raises(SystemExit) as exc_info:
-        main(["run", "--help"])
-
-    assert exc_info.value.code == 0
-    captured = capsys.readouterr()
-    assert "--diamond-uniref90" in captured.out
-    assert "--diamond-uniref90-db" in captured.out
-    assert "--diamond-threads" in captured.out
-    assert "--diamond-iterate" in captured.out
-    assert "--diamond-sensitivity" in captured.out
+    assert "PDB2NET_REFERENCE_MANIFEST_ID" in captured.out
 
 
 def test_run_returns_nonzero_for_missing_input_dir(tmp_path, capsys) -> None:
@@ -123,7 +115,7 @@ def test_run_returns_nonzero_for_missing_input_dir(tmp_path, capsys) -> None:
 
 def test_run_reports_invalid_environment_config_without_traceback(tmp_path: Path) -> None:
     environment = dict(os.environ)
-    environment["PDB2NET_DIAMOND_THREADS"] = "not-an-integer"
+    environment["PDB2NET_WORKERS_BLAST"] = "not-an-integer"
 
     result = subprocess.run(
         [
@@ -145,7 +137,7 @@ def test_run_reports_invalid_environment_config_without_traceback(tmp_path: Path
     )
 
     assert result.returncode == 1
-    assert "Invalid value for PDB2NET_DIAMOND_THREADS" in result.stderr
+    assert "Invalid value for PDB2NET_WORKERS_BLAST" in result.stderr
     assert "Traceback" not in result.stderr
 
 
@@ -182,10 +174,9 @@ def test_run_rejects_non_object_config_sections_without_traceback(
     assert "Traceback" not in captured.err
 
 
-def test_run_rejects_string_diamond_boolean_before_creating_outputs(tmp_path, monkeypatch, capsys):
-    explicit = tmp_path / "bad-diamond.json"
-    explicit.write_text('{"diamond":{"enabled":"false"}}')
-    monkeypatch.delenv("PDB2NET_DIAMOND_ENABLED", raising=False)
+def test_run_rejects_string_blast_boolean_before_creating_outputs(tmp_path, capsys):
+    explicit = tmp_path / "bad-blast.json"
+    explicit.write_text('{"blast":{"use_blastp_short":"false"}}')
 
     result = main([
         "run", "--input-dir", str(tmp_path / "missing"),
@@ -195,14 +186,87 @@ def test_run_rejects_string_diamond_boolean_before_creating_outputs(tmp_path, mo
 
     assert result == 1
     error = capsys.readouterr().err
-    assert "diamond.enabled must be true or false" in error
+    assert "blast.use_blastp_short must be true or false" in error
     assert "Traceback" not in error
     assert not (tmp_path / "outputs").exists()
 
 
+@pytest.fixture
+def run_headless(tmp_path):
+    from pdb2net import config_loader
+
+    original = dict(config_loader.get_config())
+
+    def run(*options):
+        return main([
+            "run", "--input-dir", str(tmp_path / "missing"), "--headless",
+            "--output-dir", str(tmp_path / "runs"), *options,
+        ])
+
+    try:
+        yield run
+    finally:
+        config_loader.activate_config(original)
+
+
+def test_cli_validates_effective_values_after_overrides(tmp_path, monkeypatch, capsys, run_headless):
+    from pdb2net import config_loader
+
+    job = tmp_path / "job.json"
+    job.write_text('{"distance_thresholds":{"ca_radius":-1}}')
+    monkeypatch.setenv("PDB2NET_CA_RADIUS", "-2")
+    assert run_headless("--config", str(job), "--ca-radius", "10") == 1
+    assert "INPUT_PATH_NOT_FOUND" in capsys.readouterr().err
+    assert config_loader.get_config()["distance_thresholds"]["ca_radius"] == 10
+
+
+@pytest.mark.parametrize(("overrides", "arguments", "code"), [
+    ({"network_annotations": {"tooltip_fields": ["other"]}}, [], "INVALID_NETWORK_ANNOTATIONS_CONFIG"),
+    ({}, ["--ca-radius", "NaN"], "INVALID_DISTANCE_THRESHOLDS"),
+    ({}, ["--all-atoms-radius", "inf"], "INVALID_DISTANCE_THRESHOLDS"),
+])
+def test_invalid_scientific_options_produce_readable_diagnostics(
+    tmp_path, capsys, run_headless, overrides, arguments, code,
+):
+    job = tmp_path / "job.json"
+    job.write_text(json.dumps(overrides))
+    web = tmp_path / "web"
+
+    assert run_headless("--config", str(job), "--web-output-dir", str(web), *arguments) == 1
+    error = capsys.readouterr().err
+    assert code in error and "Traceback" not in error
+    assert str(web / "summary.json") in error
+    internal, = (tmp_path / "runs").iterdir()
+    for path in (internal / "manifest.json", internal / "run_summary.json", web / "summary.json"):
+        report = json.loads(path.read_bytes(), parse_constant=pytest.fail)
+        assert report["status"] == "failed"
+        assert report["errors"][0]["code"] == code
+        assert report["config"] == {}
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_report_failure_preserves_cause_and_never_advertises_missing_or_old_summary(
+    tmp_path, monkeypatch, capsys, run_headless, stale,
+):
+    from pdb2net import pipeline
+
+    def fail_publication(*args, **kwargs):
+        raise OSError("failed to publish diagnostics")
+
+    monkeypatch.setattr(pipeline, "collect_web_outputs", fail_publication)
+    web = tmp_path / "web"
+    web.mkdir()
+    if stale:
+        (web / "summary.json").write_text("{}")
+    assert run_headless("--web-output-dir", str(web), "--ca-radius", "NaN") == 1
+    error = capsys.readouterr().err
+    assert "INVALID_DISTANCE_THRESHOLDS" in error
+    assert "Web output summary:" not in error
+
+
 def test_legacy_module_reports_invalid_config_without_traceback(tmp_path: Path) -> None:
     environment = dict(os.environ)
-    environment["PDB2NET_DIAMOND_THREADS"] = "not-an-integer"
+    environment["PDB2NET_WORKERS_BLAST"] = "not-an-integer"
 
     result = subprocess.run(
         [sys.executable, "-m", "pdb2net.main"],
@@ -214,7 +278,7 @@ def test_legacy_module_reports_invalid_config_without_traceback(tmp_path: Path) 
     )
 
     assert result.returncode == 1
-    assert "Invalid value for PDB2NET_DIAMOND_THREADS" in result.stderr
+    assert "Invalid value for PDB2NET_WORKERS_BLAST" in result.stderr
     assert "Traceback" not in result.stderr
 
 

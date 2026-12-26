@@ -26,10 +26,10 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from .config_loader import config
-from .contact_atoms import contact_positions, contact_views, count_contacts
+from .contact_atoms import contact_positions, contact_views, count_contacts, search_factor
 from .input_contract import InputValidationError
 
-INTERACTION_PIPELINE_VERSION = "pdb2net-distance-classification-v3"
+INTERACTION_PIPELINE_VERSION = "pdb2net-distance-classification-v5"
 ALLOWED_INTERACTION_TYPES = frozenset(
     {
         "Protein-Protein",
@@ -66,7 +66,7 @@ def extract_coordinates(chain: Dict[str, Any], extraction_type: str) -> np.ndarr
         Chain dictionary with a 'residues' list where each residue contains an
         'atoms' list of dicts: {"atom_name": str, "coordinates": [x, y, z]}.
     extraction_type : {"ca", "all_atoms"}
-        - "ca":    only Cα atoms (atom_name == "CA")
+        - "ca":    only Cα atoms (chemical CA label where available)
         - "all_atoms": all heavy atoms (coordinates as provided upstream)
 
     Returns
@@ -218,9 +218,16 @@ def _spatial_rows(model, views, radius, *, tight):
     """Report one row of possible partners at a time, in input order."""
     selected = [views[c["unique_chain_id"]] for c in model]
     # The largest scale gives a conservative guard for every pair in the group.
-    outer = radius + 8 * math.ulp(max(radius, max(v.coordinate_scale for v in selected)))
+    scale = max(radius, max(v.coordinate_scale for v in selected))
+    outer = radius + 8 * math.ulp(scale)
+    outer += 2 * max(v.placement_error for v in selected)
     mins = np.array([v.mins if len(v.mins) else (math.inf,) * 3 for v in selected])
     maxes = np.array([v.maxes if len(v.maxes) else (-math.inf,) * 3 for v in selected])
+    factor = search_factor(max(scale, outer))
+    if factor != 1.:
+        mins *= factor
+        maxes *= factor
+        outer *= factor
     for i in range(len(model) - 1):
         gap = np.maximum(mins[i] - maxes[i + 1:], mins[i + 1:] - maxes[i])
         if tight:

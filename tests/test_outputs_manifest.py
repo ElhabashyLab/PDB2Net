@@ -110,14 +110,11 @@ def _literal_cx2() -> str:
     )
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_summary_omits_arbitrary_diamond_strings(monkeypatch, enabled):
+def test_annotation_summary_omits_local_search_paths(monkeypatch):
     from pdb2net import pipeline
-    monkeypatch.setitem(pipeline.config, "diamond", {
-        "enabled": enabled, "sensitivity": "/private/source", "assign_uniprot_id": "/private/database",
-    })
+    monkeypatch.setitem(pipeline.config, "blastp_executable", "/private/blastp")
+    monkeypatch.setitem(pipeline.config, "blast_db_path", "/private/database")
     summary = pipeline._annotation_summary([])
-    assert summary["diamond"]["enabled"] is enabled
     assert "/private" not in json.dumps(summary)
     assert summary["swissprot"]["coverage_relaxation"]["subtract_coverage_fraction"] == 0.05
 
@@ -193,6 +190,23 @@ def test_create_run_output_paths_is_safe_under_concurrency(tmp_path: Path) -> No
         paths = list(executor.map(create_path, range(8)))
 
     assert len(set(paths)) == 8
+
+
+def test_only_one_caller_can_claim_the_same_explicit_run(tmp_path):
+    paths = create_run_output_paths(str(tmp_path))
+
+    def claim(_):
+        try:
+            outputs.reserve_run_output_paths(paths)
+        except InputValidationError as error:
+            return error.code
+        return "reserved"
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(claim, range(8)))
+
+    assert results.count("reserved") == 1
+    assert results.count("RUN_OUTPUT_DIR_NOT_EMPTY") == 7
 
 
 def test_write_failed_run_manifest_records_error_code(tmp_path: Path) -> None:
@@ -346,6 +360,31 @@ def test_web_output_reservation_is_exclusive(tmp_path: Path) -> None:
     assert error.value.code == "WEB_OUTPUT_DIR_NOT_EMPTY"
 
 
+@pytest.mark.parametrize("code,message", [
+    ("REFERENCE_FILE_MISSING", "Missing: SIFTS (sifts_tsv_path): private file.tsv"),
+    ("REFERENCE_FILE_MISSING", "Missing: SIFTS (sifts_tsv_path): private data/reference file.tsv"),
+    ("INPUT_PATH_NOT_FOUND", "Missing input folder: /work/private data/model folder"),
+    ("INPUT_PATH_NOT_FOUND", "Missing input folder: private data"),
+    ("NO_VALID_INPUT_FILES", "No files in private data"),
+    ("BLASTP_NOT_FOUND", "Missing command: private_tool"),
+    ("BLAST_DATABASE_MISSING", "Missing database: /private/database"),
+    ("INPUT_PATH_NOT_FOUND", r"Missing input: ..\private data\source\x.cif"),
+    ("PermissionError", "private details of a system error"),
+])
+def test_public_report_keeps_internal_paths_and_exception_text_private(tmp_path, code, message):
+    paths = create_run_output_paths(str(tmp_path / "internal"))
+    write_run_manifest(
+        paths.manifest_file, input_files=[], output_paths=paths, config_snapshot={},
+        status="failed", started_at="2026-01-02T03:04:05", finished_at="2026-01-02T03:04:06",
+        total_time=1.0, errors=[{"code": code, "message": message}],
+    )
+    write_run_summary(paths)
+    summary = collect_web_outputs(paths, str(tmp_path / "outputs"))
+    assert summary["errors"][0]["code"] == code
+    assert "private" not in json.dumps(summary)
+    assert json.loads(Path(paths.manifest_file).read_bytes())["errors"][0]["message"] == message
+
+
 def test_failed_web_summary_is_diagnostic_only_and_never_copies_partial_artifacts(
     tmp_path: Path,
 ) -> None:
@@ -375,7 +414,8 @@ def test_failed_web_summary_is_diagnostic_only_and_never_copies_partial_artifact
 
 
 @pytest.mark.parametrize("failure", ["second_copy", "partial_copy", "summary"])
-def test_publication_failure_removes_only_its_own_artifacts(tmp_path, monkeypatch, failure) -> None:
+@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
+def test_publication_failure_removes_only_its_own_artifacts(tmp_path, monkeypatch, failure, error) -> None:
     paths = create_run_output_paths(str(tmp_path / "internal"))
     for name in ("A.cx2", "B.cx2"):
         Path(paths.chain_dir, name).write_text(_literal_cx2(), encoding="utf-8")
@@ -393,7 +433,7 @@ def test_publication_failure_removes_only_its_own_artifacts(tmp_path, monkeypatc
     write_run_summary(paths)
     web = tmp_path / "web"
     reserve_web_output_directory(str(web))
-    sentinel = web / "networks" / "keep.txt"
+    sentinel = web / "networks" / "A.cx2"
     sentinel.write_text("unrelated", encoding="utf-8")
     original_copy = outputs.shutil.copy2
     original_summary = outputs._write_public_summary
@@ -405,19 +445,19 @@ def test_publication_failure_removes_only_its_own_artifacts(tmp_path, monkeypatc
         if calls == 2 and failure != "summary":
             if failure == "partial_copy":
                 Path(destination).write_bytes(b"incomplete")
-            raise OSError("injected publication failure")
+            raise error("injected publication failure")
         return original_copy(source, destination, **kwargs)
 
-    def summary(path, value):
-        original_summary(path, value)
+    def summary(path, value, **kwargs):
+        original_summary(path, value, **kwargs)
         if value["status"] == "success":
-            raise OSError("injected publication failure")
+            raise error("injected publication failure")
 
     with monkeypatch.context() as patch:
         patch.setattr(outputs.shutil, "copy2", copy)
         if failure == "summary":
             patch.setattr(outputs, "_write_public_summary", summary)
-        with pytest.raises(OSError, match="injected publication failure"):
+        with pytest.raises(error, match="injected publication failure"):
             collect_web_outputs(paths, str(web), web_output_prepared=True)
 
     assert list((web / "networks").iterdir()) == [sentinel]
@@ -426,3 +466,40 @@ def test_publication_failure_removes_only_its_own_artifacts(tmp_path, monkeypatc
     assert not (web / "summary.json").exists()
     assert sentinel.read_text(encoding="utf-8") == "unrelated"
     assert Path(paths.chain_dir, "A.cx2").read_text(encoding="utf-8") == _literal_cx2()
+
+
+@pytest.mark.parametrize("name", ["summary.json", f".summary.json.{os.getpid()}.tmp"])
+def test_reserved_web_output_preserves_existing_summary_files(tmp_path, name):
+    paths = write_failed_run_manifest(
+        str(tmp_path / "internal"), input_path="inputs", config_snapshot={}, error=OSError("test")
+    )
+    web = tmp_path / "web"
+    reserve_web_output_directory(str(web))
+    sentinel = web / name
+    sentinel.write_bytes(b"keep")
+    with pytest.raises((InputValidationError, FileExistsError)):
+        collect_web_outputs(paths, str(web), web_output_prepared=True)
+    assert sentinel.read_bytes() == b"keep"
+    assert [p for p in web.rglob("*") if p.is_file()] == [sentinel]
+
+
+def test_rollback_skips_replacements_and_continues_after_unlink_failure(tmp_path, monkeypatch):
+    own, replaced, locked = (tmp_path / name for name in ("own", "replaced", "locked"))
+    for path in (own, replaced, locked):
+        path.write_bytes(b"partial")
+    created = {p: p.stat() for p in (own, replaced, locked)}
+    foreign = tmp_path / "foreign"
+    foreign.write_bytes(b"keep")
+    foreign.replace(replaced)
+    unlink = Path.unlink
+
+    def remove(path):
+        if path == locked:
+            raise PermissionError("locked")
+        unlink(path)
+
+    monkeypatch.setattr(Path, "unlink", remove)
+    error = KeyboardInterrupt()
+    outputs._rollback_publication(created, error)
+    assert not own.exists() and replaced.read_bytes() == b"keep"
+    assert "locked" in error.__notes__[0]

@@ -324,10 +324,40 @@ def test_dense_candidates_share_existing_keys_and_preserve_budget(monkeypatch):
             list(unique_contacts(a, b, 5., budget=DetailedInteractionBudget(max_rows=0)))
 
 
+@pytest.mark.parametrize("far", [1e155, 1e308])
+def test_finite_outliers_do_not_overflow_the_contact_search(far):
+    left = ContactView(chain(residue(1, [("CA", 0., "A", .5), ("CA", far, "B", .5)])))
+    right = ContactView(chain(residue(1, [("CA", -far, "", 1.)]),
+                              residue(2, [("CA", 5., "", 1.)]),
+                              residue(3, [("CA", 5.001, "", 1.)])))
+    for a, b in ((left, right), (right, left)):
+        assert count_contacts(a, b, 5.) == 1
+        assert [distance for _, _, distance in unique_contacts(a, b, 5.)] == [5.]
+
+
+def test_squared_diagonal_roundoff_and_disjoint_extreme_boxes():
+    import sys
+    import numpy as np
+
+    x = math.sqrt(sys.float_info.max / 12)
+    def diagonal(value):
+        r = residue(1, [("CA", 0., "", 1.)])
+        r["atoms"][0]["coordinates"] = [value] * 3
+        return r
+
+    a, b = [ContactView(chain(diagonal(v), residue(2, [("CA", 0., "", 1.)]))) for v in (x, -x)]
+    assert count_contacts(a, b, 5.) == 1
+    assert [row[-1] for row in unique_contacts(a, b, 5.)] == [0.]
+    model = [dict(chain_id=k, unique_chain_id=k) for k in "ABC"]
+    views = {k: ContactView(chain(diagonal(v))) for k, v in zip("ABC", [1.4e308, -1.4e308, 1.4e308])}
+    with np.errstate(over="raise"):
+        assert list(distances.chain_pairs(model, views, 5., spatial_budget=1)) == [(model[0], model[2])]
+
+
 def test_isolated_chain_still_checks_nonfinite_coordinates():
     a = chain(residue(1, [("CB", float("nan"), "", 1)]))
     a.update(chain_id="A", unique_chain_id="TST:A", molecule_type="Protein")
-    with pytest.raises(ValueError):
+    with pytest.raises(InputValidationError, match="INVALID_ATOM_COORDINATES"):
         distances.calculate_distances_with_ckdtree([{"file_path": "test", "atom_data": [a]}])
 
 

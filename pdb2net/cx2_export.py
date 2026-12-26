@@ -50,7 +50,11 @@ def _cx_attr_type(value: Any) -> str:
     if isinstance(value, bool):
         return "boolean"
     if isinstance(value, numbers.Integral):
-        return "integer"
+        if -(2**31) <= value < 2**31:
+            return "integer"
+        if -(2**63) <= value < 2**63:
+            return "long"
+        raise ValueError("CX2 integer attributes must fit the signed 64-bit range.")
     if isinstance(value, numbers.Real):
         return "double"
     return "string"
@@ -79,6 +83,9 @@ def _attribute_types(records: list[Mapping[str, Any]], fields: list[str]) -> dic
             converted = _cx_attr_value(record.get(field))
             if converted != "":
                 observed.add(_cx_attr_type(converted))
+        if observed == {"integer", "long"}:
+            declarations[field] = "long"
+            continue
         if len(observed) > 1:
             raise ValueError(
                 f"CX2 attribute {field!r} contains incompatible scalar types: "
@@ -92,6 +99,7 @@ def _visual_properties(
     *,
     color_map: Mapping[str, str],
     profile: Mapping[str, Any],
+    node_values: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
     discrete_map = [
         {"v": str(key), "vp": str(color_map[key])}
@@ -109,7 +117,7 @@ def _visual_properties(
                         "NODE_WIDTH": VISUAL_TUNING["node_width"],
                         "NODE_HEIGHT": VISUAL_TUNING["node_height"],
                         "NODE_BORDER_WIDTH": profile["node_border_width"],
-                        "NODE_BORDER_TRANSPARENCY": profile["node_border_transparency_headless"],
+                        "NODE_BORDER_OPACITY": profile["node_border_transparency_headless"] / 255,
                         "NODE_BORDER_COLOR": profile["node_border_color"],
                     },
                     "edge": {
@@ -148,11 +156,14 @@ def _visual_properties(
             "type": "PASSTHROUGH",
             "definition": {"attribute": "linked_identity_border_color", "type": "string"},
         }
-        item["nodeMapping"]["NODE_BORDER_TRANSPARENCY"] = {
-            "type": "PASSTHROUGH",
+        # Preserve the shared Desktop column and map its byte values to CX2 opacity.
+        border_values = {node["linked_identity_border_transparency"] for node in node_values}
+        item["nodeMapping"]["NODE_BORDER_OPACITY"] = {
+            "type": "DISCRETE",
             "definition": {
                 "attribute": "linked_identity_border_transparency",
                 "type": "integer",
+                "map": [{"v": value, "vp": value / 255} for value in sorted(border_values)],
             },
         }
         mappings = {
@@ -245,16 +256,11 @@ def export_cx2_headless(
             if profile["is_linked_identity_network"]
             else str(profile["node_border_color"])
         )
-        border_transparency = (
-            int(
-                raw.get(
-                    "linked_identity_border_transparency",
-                    profile["node_border_transparency_headless"],
-                )
-            )
-            if profile["is_linked_identity_network"]
-            else int(profile["node_border_transparency_headless"])
-        )
+        border_transparency = profile["node_border_transparency_headless"]
+        if profile["is_linked_identity_network"]:
+            border_transparency = raw.get("linked_identity_border_transparency", border_transparency)
+        if type(border_transparency) is not int or not 0 <= border_transparency <= 255:
+            raise ValueError("CX2 border transparency must be an integer from 0 to 255.")
         values: dict[str, Any] = {
             "name": str(raw.get("name", label)),
             "tooltip": str(raw.get("tooltip", "")),
@@ -352,7 +358,9 @@ def export_cx2_headless(
             {scope: declaration_values[scope] for scope in CX2_DECLARATION_SCOPES}
         ]
     }
-    visual_props = _visual_properties(color_map=color_map, profile=profile)
+    visual_props = _visual_properties(
+        color_map=color_map, profile=profile, node_values=node_records_for_types
+    )
     metadata = {
         "metaData": [
             {"name": "attributeDeclarations", "elementCount": 1},

@@ -37,7 +37,6 @@ def test_checked_in_nextgen_cli_preserves_independent_annotation_expectations(tm
         "reference_manifest_id": "checked-in-nextgen-excerpt-v1",
         "open_in_cytoscape": False,
         "workers": {"parsing": 1, "blast_threads": 1},
-        "diamond": {"enabled": False},
         "networks": {
             "chain_per_pdb": True, "protein_per_pdb": False,
             "combined_chain_network": False, "combined_protein_network": False,

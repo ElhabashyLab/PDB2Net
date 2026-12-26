@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from fractions import Fraction
 import itertools
 import math
 import re
 
 import gemmi
 
+from .atom_metadata import cif_category
 from .contact_atoms import contact_positions
 from .input_contract import InputValidationError
 from .structure_identity import ChainIdentity
@@ -61,6 +63,38 @@ def _limit():
                                "Assembly expansion exceeds the processing limit. Select a smaller assembly or original coordinates.")
 
 
+_IDENTITY = ((1, 0, 0), (0, 1, 0), (0, 0, 1)), (0, 0, 0)
+
+
+class _Product(gemmi.Transform):
+    """Keep the factors alongside the ordinary Gemmi transform used for validation."""
+
+    __slots__ = ("factors",)
+
+    def __init__(self, factors):
+        self.factors = factors
+        combined = factors[0]
+        for factor in factors[1:]:
+            combined = combined.combine(factor)
+        super().__init__(combined.mat, combined.vec)
+
+
+def _coefficients(transform):
+    """Compose only selected operations, before rounding or comparing copies."""
+    if not isinstance(transform, _Product):
+        rotation = tuple(tuple(Fraction(str(x)) for x in row) for row in transform.mat.tolist())
+        return rotation, tuple(Fraction(str(x)) for x in transform.vec)
+    rotation, offset = _coefficients(transform.factors[0])
+    for factor in transform.factors[1:]:
+        matrix, translation = _coefficients(factor)
+        columns = tuple(zip(*matrix))
+        offset = tuple(t + sum(x * y for x, y in zip(row, translation))
+                       for row, t in zip(rotation, offset))
+        rotation = tuple(tuple(sum(x * y for x, y in zip(row, col)) for col in columns)
+                         for row in rotation)
+    return rotation, offset
+
+
 def _operations(expression, operators):
     """Expand mmCIF operator lists, ranges and right-to-left Cartesian products."""
     expr = re.sub(r"\s+", "", expression)
@@ -91,17 +125,15 @@ def _operations(expression, operators):
         if product > MAX_COPIES:
             _limit()
     for keys in itertools.product(*choices):
-        transform = operators[keys[0]]
-        for key in keys[1:]:
-            transform = transform.combine(operators[key])
+        transform = operators[keys[0]] if len(keys) == 1 else _Product(tuple(operators[k] for k in keys))
         yield "*".join(keys), transform
 
 
 def _cif_definitions(block):
     # Gemmi's Structure.assemblies omits some deposited definitions, including
     # alternate views in icosahedral entries. Keep the deposited order and IDs.
-    headers = block.get_mmcif_category("_pdbx_struct_assembly.")
-    generators = block.get_mmcif_category("_pdbx_struct_assembly_gen.")
+    headers = cif_category(block, "_pdbx_struct_assembly.")
+    generators = cif_category(block, "_pdbx_struct_assembly_gen.")
     if not headers and not generators:
         return []
     ids = headers.get("id", [])
@@ -109,7 +141,7 @@ def _cif_definitions(block):
         _invalid("Incomplete or duplicate assembly definitions.")
     if len(ids) > MAX_ASSEMBLIES:
         _limit()
-    table = block.get_mmcif_category("_pdbx_struct_oper_list.")
+    table = cif_category(block, "_pdbx_struct_oper_list.")
     operators = {}
     def number(field, index):
         value = table[field][index]
@@ -187,7 +219,7 @@ def read_coordinates(structure, block, text, *, original_only=False):
         definitions = _cif_definitions(block) if block is not None else _pdb_definitions(structure, text)
     except InputValidationError:
         raise
-    except (ValueError, KeyError, TypeError, IndexError, AttributeError, RuntimeError) as exc:
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, RuntimeError, OverflowError) as exc:
         raise InputValidationError("INVALID_ASSEMBLY", "Cannot read assembly definitions. Select original coordinates.") from exc
     if len(definitions) > MAX_ASSEMBLIES:
         _limit()
@@ -255,6 +287,7 @@ class PlacedResidues:
     source: list
     rotation: tuple
     translation: tuple
+    streamed: bool = True
 
     def __len__(self):
         return len(self.source)
@@ -266,16 +299,10 @@ class PlacedResidues:
         return dict(res, atoms=_TransformedAtoms(res["atoms"], self.rotation, self.translation))
 
 
-def _copy_chain(chain, residues, key, label, name, transform, *, streamed):
+def _copy_chain(chain, residues, key, label, name, operation, *, streamed):
     original = ChainIdentity.from_mapping(chain["chain_identity"])
     identity = ChainIdentity(original.structure_key, f"{original.structure_display_id}:assembly{key}", label, original.model_index)
-    if streamed:
-        residues = PlacedResidues(residues, tuple(map(tuple, transform.mat.tolist())), tuple(transform.vec))
-    elif not transform.is_identity():
-        rotation, translation = transform.mat.tolist(), transform.vec.tolist()
-        residues = [dict(res, atoms=_TransformedAtoms(res["atoms"], rotation, translation)) for res in residues]
-    else:
-        residues = list(residues)
+    residues = PlacedResidues(residues, *operation, streamed)
     return dict(chain, chain_id=label, chain_identity=identity.as_dict(), assembly_id=key, operator=name,
                 source_chain_id=chain["chain_id"], residues=residues,
                 unique_chain_id=identity.node_id(include_model=chain["unique_chain_id"] == original.node_id(include_model=True)))
@@ -296,10 +323,10 @@ def _chain_operations(chain, by_label, use_labels):
     for i, (signature, labels) in enumerate(parts.items(), 1):
         # The last included residue supplies the operator name.
         last = max(labels, key=lambda k: blocks[k][-1][0])
-        name, transform = by_label[last][signature]
+        name = by_label[last][signature]
         size = sum(sizes[k] for k in labels)
         selection = None if len(labels) == len(blocks) else tuple(labels)
-        yield i, name, transform, size, selection, blocks
+        yield i, name, signature, size, selection, blocks
 
 
 def build_assemblies(structure, parsed, policy, *, prepare=False):
@@ -324,12 +351,12 @@ def build_assemblies(structure, parsed, policy, *, prepare=False):
             continue
         by_label = defaultdict(dict)
         for labels, name, transform in generators:
-            signature = tuple(x for row in transform.mat.tolist() for x in row) + tuple(transform.vec)
+            signature = _coefficients(transform)
             for label in labels:
-                by_label[label].setdefault(signature, (name, transform))
+                by_label[label].setdefault(signature, name)
         # A complete identity operation adds no positions or candidate pairs.
         # The existing original group is measured just once, with spatial pruning.
-        if (len(models) == 1 and all(op.is_identity() for _, _, op in generators)
+        if (len(models) == 1 and all(len(ops) == 1 and _IDENTITY in ops for ops in by_label.values())
                 and all((res.get("subchain") if use_labels else chain["chain_id"]) in by_label
                         for chain in chains for res in chain["residues"])):
             reuse_original = True
@@ -347,7 +374,7 @@ def build_assemblies(structure, parsed, policy, *, prepare=False):
             reserved = {c["chain_id"] for c in model}
             count = 0
             for chain in model:
-                for i, name, transform, size, selection, blocks in _chain_operations(chain, by_label, use_labels):
+                for i, name, operation, size, selection, blocks in _chain_operations(chain, by_label, use_labels):
                     positions += size
                     if positions > MAX_EXPANDED_ATOMS:
                         _limit()
@@ -373,8 +400,8 @@ def build_assemblies(structure, parsed, policy, *, prepare=False):
                         while label in reserved:
                             label += "."
                         reserved.add(label)
-                    independent |= len(models) > 1 or not transform.is_identity() or len(residues) != len(chain["residues"])
-                    plans.append((chain, residues, key, label, name, transform))
+                    independent |= len(models) > 1 or operation != _IDENTITY or len(residues) != len(chain["residues"])
+                    plans.append((chain, residues, key, label, name, operation))
                     copies += 1
                     count += 1
                     if copies > MAX_COPIES:

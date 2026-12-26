@@ -221,6 +221,41 @@ def test_prepared_failure_after_raw_export_publishes_only_diagnostics(tmp_path, 
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("limit", ["rows", "bytes"])
+def test_reused_upload_keeps_first_contact_table_at_job_limit(tmp_path, settings, limit):
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    for name in ("1bna.cif", "4hhb.pdb"):
+        (inputs / name).write_bytes((DATA / name).read_bytes())
+    settings["networks"] = {key: key == "chain_per_pdb" for key in settings["networks"]}
+    settings["resource_limits"]["max_detailed_interaction_" + limit] = 2000 if limit == "rows" else 125000
+    activate_config(settings)
+    control = tmp_path / "control"
+    pipeline.run_pipeline(str(inputs), web_output_dir=str(control))
+    expected = json.loads((control / "summary.json").read_text())
+    assert expected["interactions"] == ["interactions/1BNA_detailed_interactions.csv"]
+
+    facts, mapping, streams = [], {}, {}
+    for name in ("4hhb.pdb", "1bna.cif"):
+        path = inputs / name
+        rows = []
+        item = prepare_structure(path, contact_sink=rows.append)
+        key = item["structure_identity"]["canonical_id"]
+        mapping[key] = str(path)
+        streams[key] = lambda rows=rows: iter(rows)
+        facts.append(item)
+    for idx, selected in enumerate((facts[1:], facts[:1], facts)):
+        web = tmp_path / f"mixed-{idx}"
+        ids = [f["structure_identity"]["canonical_id"] for f in selected]
+        analyze_mixed(inputs, selected, settings, streams, upload_sources={k: mapping[k] for k in ids},
+                      web_output_dir=str(web))
+        observed = json.loads((web / "summary.json").read_text())
+        for field in ("input_files", "interactions", "skipped_outputs", "warnings"):
+            assert observed[field] == expected[field]
+        assert (web / expected["interactions"][0]).read_bytes() == (control / expected["interactions"][0]).read_bytes()
+
+
+@pytest.mark.integration
 def test_optional_csv_preflight_keeps_raw_table_and_both_networks(tmp_path, settings):
     inputs = tmp_path / "inputs"
     inputs.mkdir()

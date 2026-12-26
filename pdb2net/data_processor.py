@@ -26,13 +26,13 @@ from typing import Any, Dict, List
 
 from .config_loader import config
 from .coordinates import auto_model_position, model_policy
-from .atom_metadata import atom_key
+from .atom_metadata import AtomMetadata, atom_key
 from .input_contract import InputValidationError
 from .residue_types import AMINO_ACIDS, DNA_RESIDUES, POLYMER_MOLECULE_TYPES, RNA_RESIDUES, normalize_residue_name
 from .structure_identity import ChainIdentity, StructureIdentity
 
 PARSER_SEMANTICS = (
-    "validated-single-document-gemmi-merged-chains-heavy-atoms-no-hydrogen-or-deuterium-v6"
+    "validated-single-document-gemmi-merged-chains-heavy-atoms-no-hydrogen-or-deuterium-v9"
 )
 
 # Set of allowed residue names for proteins and nucleic acids.
@@ -46,7 +46,7 @@ class _HeavyAtoms:
     residue: gemmi.Residue
     model: int
     chain: str
-    overrides: dict
+    metadata: AtomMetadata
     count: int
 
     def __len__(self):
@@ -55,22 +55,26 @@ class _HeavyAtoms:
     def __iter__(self):
         for atom in self.residue:
             if atom.element.name not in ("H", "D"):
-                yield _atom_record(atom, self.model, self.chain, self.residue, self.overrides)
+                yield _atom_record(atom, self.model, self.chain, self.residue, self.metadata)
 
     def __getitem__(self, index):
         return list(self)[index]
 
 
-def _atom_record(atom, model, chain, residue, overrides):
-    occupancy = getattr(atom, "occ", None)
-    if overrides:
-        occupancy = overrides.get(atom_key(model, chain, residue, atom), occupancy)
-    return {
+def _atom_record(atom, model, chain, residue, metadata):
+    record = {
         "atom_name": atom.name,
         "coordinates": list(atom.pos),
         "altloc": getattr(atom, "altloc", "").replace("\x00", "").strip(),
-        "occupancy": occupancy,
+        "occupancy": getattr(atom, "occ", None),
     }
+    if metadata.occupancies or metadata.ca_overrides:
+        key = atom_key(model, chain, residue, atom)
+        if key in metadata.occupancies:
+            record["occupancy"] = metadata.occupancies[key]
+        if key in metadata.ca_overrides:
+            record["is_ca"] = metadata.ca_overrides[key]
+    return record
 
 
 def process_structure(structure_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -119,7 +123,7 @@ def process_structure(structure_data: Dict[str, Any]) -> Dict[str, Any]:
     file_path = structure_data["file_path"]
     pdb_id = structure_data["pdb_id"]
     structure: gemmi.Structure = structure_data["structure"]
-    occupancies = structure_data.get("atom_occupancies", {})
+    metadata = structure_data.get("atom_metadata") or AtomMetadata()
     compact = structure_data.get("compact_atoms", False)
     identity_raw = structure_data.get("structure_identity")
     if isinstance(identity_raw, dict):
@@ -172,32 +176,36 @@ def process_structure(structure_data: Dict[str, Any]) -> Dict[str, Any]:
 
                 if compact:
                     count = sum(atom.element.name not in ("H", "D") for atom in res)
-                    atoms = _HeavyAtoms(res, serial, chain.name, occupancies, count)
+                    atoms = _HeavyAtoms(res, serial, chain.name, metadata, count)
                 else:
-                    atoms = [_atom_record(atom, serial, chain.name, res, occupancies)
+                    atoms = [_atom_record(atom, serial, chain.name, res, metadata)
                              for atom in res if atom.element.name not in ("H", "D")]
 
+                # Retain supported chains containing only H/D until the
+                # eligibility pass can report why they were omitted.
+                polymer = res.entity_type == gemmi.EntityType.Polymer
+                polymer_type = polymer_types.get(getattr(res, "subchain", ""), "Unknown")
+                if ((res_name in ALLOWED_RESIDUES and (atoms or polymer))
+                        or (polymer and polymer_type in POLYMER_MOLECULE_TYPES)):
+                    is_valid_chain = True
                 if atoms:
                     residue_record = {
                         "residue_name": res_name,
                         "residue_number": res.seqid.num,
-                        "is_polymer": res.entity_type == gemmi.EntityType.Polymer,
-                        "polymer_type": polymer_types.get(getattr(res, "subchain", ""), "Unknown"),
+                        "is_polymer": polymer,
+                        "polymer_type": polymer_type,
                         "atoms": atoms,
                     }
                     if getattr(res, "subchain", ""):
                         residue_record["subchain"] = res.subchain
+                    if getattr(res, "label_seq", None) is not None:
+                        residue_record["label_seq_id"] = res.label_seq
                     insertion_code = getattr(res.seqid, "icode", "").strip()
                     if insertion_code:
                         residue_record["insertion_code"] = insertion_code
                     if original_res_name != res_name:
                         residue_record["original_residue_name"] = original_res_name
                     residues.append(residue_record)
-                    if res_name in ALLOWED_RESIDUES or (
-                        residue_record["is_polymer"]
-                        and residue_record["polymer_type"] in POLYMER_MOLECULE_TYPES
-                    ):
-                        is_valid_chain = True
 
             # Contact selection subsequently excludes unsupported/empty chains.
             if is_valid_chain:

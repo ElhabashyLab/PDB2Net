@@ -156,17 +156,21 @@ def _determine_molecule_info_details(
     aliases = pdb_aliases or (pdb_id,)
     search_keys = [f"{alias.lower()}_{chain_id}" for alias in aliases if alias]
     fasta_name, mol_type, _ = "Unknown", "Unknown", None
+    fasta_info = ""
     for search_key in search_keys:
         fasta_name, mol_type, _ = determine_from_fasta(search_key, pdb_fasta)
         if search_key in pdb_fasta:
+            fasta_info = pdb_fasta[search_key]["info"]
             break
 
     accessions: set[str] = set()
+    ranges = []
     for search_key in search_keys:
         for segment in pdb_to_sifts_segments.get(search_key, ()):
             accession = str(segment.get("accession") or "").strip()
             if accession:
                 accessions.add(accession)
+                ranges.append((segment.get("res_beg"), segment.get("res_end")))
     # Compatibility for callers/tests that inject only the historical mapping.
     if not accessions:
         accessions.update(
@@ -194,11 +198,52 @@ def _determine_molecule_info_details(
     return {
         "name": name,
         "fasta_name": fasta_name,
+        "fasta_info": fasta_info,
         "molecule_type": mol_type,
         "uniprot_id": uniprot_id,
         "external_status": status,
         "external_accessions": sorted(accessions),
+        "external_ranges": ranges,
     }
+
+
+def _note_partial_sifts(chain, ranges, fasta_info):
+    """Report one gap in the selected mapping's PDB sequence ranges, without mapping residues."""
+    # Author numbering and observed chain length cannot locate a SEQRES gap.
+    header_length = re.match(r"(?:mol:\S+\s+)?length:([0-9]+)(?:\s|$)", fasta_info)
+    try:
+        length = int(header_length[1]) if header_length else None
+        spans = sorted({(int(start), int(end)) for start, end in ranges})
+    except (TypeError, ValueError):
+        return
+    if not spans or any(start < 1 or end < start or (length is not None and end > length)
+                        for start, end in spans):
+        return
+
+    last = 0
+    for start, end in spans:
+        if start > last + 1:
+            gap_end = start - 1
+            break
+        last = max(last, end)
+    else:
+        if length is None or last == length:
+            return
+        gap_end = length
+
+    gap = f"position {gap_end}" if gap_end == last + 1 else f"positions {last + 1}–{gap_end}"
+    reported = f" (PDB sequence {spans[0][0]}–{spans[0][1]})" if len(spans) == 1 else ""
+    uid = chain.get("unique_chain_id") or chain["chain_id"]
+    note = "Protein edges count whole-chain contacts, which may lie outside the mapped region."
+    chain["sifts_projection_note"] = f"Partial SIFTS mapping. {note}"
+    chain.setdefault("annotation_warnings", []).append({
+        "code": "PARTIAL_SIFTS_MAPPING",
+        "message": (
+            f"Partial SIFTS mapping of {uid} to {chain['uniprot_id']}{reported}. "
+            f"The selected segments leave PDB sequence {gap} uncovered. {note} "
+            "UniProt IDs in the contact CSV label entire chains."
+        ),
+    })
 
 
 def process_molecule_info(
@@ -316,6 +361,12 @@ def process_molecule_info(
                             ),
                         }
                     )
+                best = [s for s in chain.get("embedded_annotations", {}).get("uniprot", [])
+                        if s.get("best_mapping")]
+                if len({s.get("label_asym_id") for s in best}) == 1:
+                    _note_partial_sifts(
+                        chain, ((s.get("pdb_start"), s.get("pdb_end")) for s in best), details["fasta_info"],
+                    )
                 continue
             if annotation_cfg["use_embedded_sifts"] and embedded_status == "ambiguous_multi_mapping":
                 # An ambiguous embedded mapping blocks lower-priority identity
@@ -345,6 +396,7 @@ def process_molecule_info(
                 chain["matched_id"] = uniprot_id
                 chain["representative_accession"] = uniprot_id
                 chain["annotation_confidence"] = "high"
+                _note_partial_sifts(chain, details["external_ranges"], details["fasta_info"])
 
     # # Optional: brief sample output for debugging/verification (limited to first ~20 structures)
     # print("\nUniProt assignments (example for up to 20 input files):")

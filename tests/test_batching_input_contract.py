@@ -1,6 +1,7 @@
 import multiprocessing
 import os
 from pathlib import Path
+import signal
 import time
 
 import pytest
@@ -10,10 +11,19 @@ from pdb2net.batching import batch_run
 from pdb2net.input_contract import InputValidationError
 
 
-def _wait_for_grandchild(_files) -> None:
-    grandchild = multiprocessing.Process(target=time.sleep, args=(10,))
+def _sleep_in_grandchild(marker: Path) -> None:
+    marker.write_text(str(os.getpid()))
+    time.sleep(10)
+
+
+def _wait_for_grandchild(files) -> None:
+    marker = Path(files[0]).with_suffix(".pid")
+    grandchild = multiprocessing.Process(target=_sleep_in_grandchild, args=(marker,))
     grandchild.start()
+    # Keep the batch alive to reap its child when the whole group receives TERM.
+    signal.signal(signal.SIGTERM, lambda *_: None)
     grandchild.join()
+    marker.with_suffix(".exitcode").write_text(str(grandchild.exitcode))
 
 
 class FakeProcess:
@@ -140,6 +150,22 @@ def test_skipped_file_logging_never_reparses_input(tmp_path, monkeypatch):
     log = tmp_path / "skipped.txt"
     batching.append_skipped_batch_log(str(log), [str(tmp_path / "large.cif.gz")], "timeout")
     assert log.read_text() == "large.cif.gz\ttimeout\n"
+
+
+def test_interrupted_join_cleans_up_only_the_started_batch(tmp_path, monkeypatch):
+    inputs = _write_batch_inputs(tmp_path)
+    monkeypatch.setitem(batching.config, "output_path", str(tmp_path / "results"))
+    process = FakeProcess(exitcode=None, alive=True, terminate_stops=False)
+    calls = []
+    def join(timeout=None):
+        calls.append(timeout)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+    process.join = join
+    with pytest.raises(KeyboardInterrupt):
+        batch_run(str(inputs), lambda _: None, process_factory=lambda **_kw: process)
+    assert not process.is_alive() and process.kill_called
+    assert calls[1:] == [batching.TERMINATION_GRACE_SECONDS] * 2
 
 
 def test_batch_run_returns_false_after_timeout(tmp_path: Path, monkeypatch) -> None:
@@ -293,12 +319,23 @@ def test_real_timeout_stops_descendant_process_tree(
     input_dir = _write_batch_inputs(tmp_path, count=1)
     monkeypatch.setitem(batching.config, "output_path", str(tmp_path / "outputs"))
     monkeypatch.setitem(batching.config, "open_in_cytoscape", False)
-    monkeypatch.setattr(
-        batching.multiprocessing,
-        "Process",
-        multiprocessing.get_context("spawn").Process,
-    )
-    started = time.monotonic()
+    marker = input_dir / "1abc.pid"
+    process_type = multiprocessing.get_context("spawn").Process
+    start = process_type.start
+    started = None
+
+    def start_and_wait_for_grandchild(process):
+        nonlocal started
+        start(process)
+        # Exclude interpreter startup from the deliberately short batch timeout.
+        deadline = time.monotonic() + 10
+        while not marker.exists() and process.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert marker.is_file()
+        started = time.monotonic()
+
+    monkeypatch.setattr(process_type, "start", start_and_wait_for_grandchild)
+    monkeypatch.setattr(batching.multiprocessing, "Process", process_type)
 
     complete = batch_run(
         str(input_dir),
@@ -308,7 +345,13 @@ def test_real_timeout_stops_descendant_process_tree(
     )
 
     assert complete is False
+    assert started is not None
     assert time.monotonic() - started < 3
+    assert int(marker.with_suffix(".exitcode").read_text()) == -signal.SIGTERM
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(marker.read_text()), 0)
+    log = tmp_path / "outputs" / "error_in_batch_log" / "skipped_batches.txt"
+    assert log.read_text() == "1abc.cif\ttimeout>0.01min\n"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group behavior")

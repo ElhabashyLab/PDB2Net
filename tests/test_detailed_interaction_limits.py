@@ -1,3 +1,4 @@
+import csv
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,7 +11,7 @@ from pdb2net.detailed_results_exporter import (
     export_detailed_interactions,
 )
 from pdb2net.input_contract import InputValidationError
-from pdb2net.detailed_results_exporter import DETAILED_INTERACTION_COLUMNS
+from reference_oracle import CONTACT_CSV_COLUMNS
 
 
 def _structure(pdb_id: str, *, atoms_a: int = 1) -> dict:
@@ -72,7 +73,7 @@ def test_shared_pair_counts_once_per_assembly_before_writing(tmp_path, limit, mo
     edges = [dict(_interactions("PAIR")[0], all_atoms_count=1)]
     budget = DetailedInteractionBudget(max_rows=limit, skipped=[])
     if limit == 1:
-        monkeypatch.setattr(detailed_results_exporter, "unique_contacts",
+        monkeypatch.setattr(detailed_results_exporter, "iter_contact_rows",
                             lambda *a, **k: pytest.fail("contact enumeration started before preflight"))
     export_detailed_interactions(structure, edges, str(tmp_path), budget=budget)
     assert len(list(tmp_path.glob("*.csv"))) == budget.rows == (0 if limit == 1 else 2)
@@ -100,7 +101,7 @@ def test_csv_chain_labels_preserve_model_identity(tmp_path, monkeypatch, policy)
                              "model_index": model, "interaction_type": "Protein-Protein"})
     export_detailed_interactions({"pdb_id": "TST1", "atom_data": chains}, interactions, str(tmp_path))
     frame = pd.read_csv(tmp_path / "TST1_detailed_interactions.csv")
-    assert list(frame.columns) == list(DETAILED_INTERACTION_COLUMNS)
+    assert tuple(frame.columns) == CONTACT_CSV_COLUMNS
     assert len(frame) == len(model_indices)
     expected = [(f"TST1:model{i}:A", f"TST1:model{i}:B") for i in model_indices] if include_models else [("A", "B")]
     assert list(zip(frame["Chain_A"], frame["Chain_B"])) == expected
@@ -116,10 +117,43 @@ def test_detailed_export_streams_stable_csv_and_records_exact_budget(tmp_path: P
     output = tmp_path / "TST1_detailed_interactions.csv"
     frame = pd.read_csv(output)
     assert returned is budget
-    assert list(frame.columns) == list(DETAILED_INTERACTION_COLUMNS)
+    assert tuple(frame.columns) == CONTACT_CSV_COLUMNS
     assert len(frame) == budget.rows == 1
     assert budget.bytes == output.stat().st_size
     assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_contact_csv_escapes_each_text_cell_and_counts_exact_utf8_bytes(tmp_path, monkeypatch):
+    from pdb2net.config_loader import config
+
+    monkeypatch.setitem(config, "structure_model_policy", "first")
+    structure = _structure("-TST")
+    left, right = structure["atom_data"]
+    left.update(chain_id="\tA", uniprot_id="\ufeff　＝A")
+    right.update(chain_id=" B", uniprot_id="'B")
+    edges = _interactions("-TST")
+    edges[0]["interaction_type"] = "@test"
+    contact = ["-TST:A", "-TST:B", "-1", r"[\]:", r"-1[\]::U[Z]\X", "\rA",
+               "12", "é", "12é:GLY", '\nB,"C"\r\nD', 1.25]
+    expected = (
+        ",".join(CONTACT_CSV_COLUMNS) + "\n"
+        + "'-TST,'\tA," + r"'-1[\[\\\]:]:U[Z]\X" + ",\"'\rA\", B,12[é]:GLY,"
+        "\"'\nB,\"\"C\"\"\r\nD\",1.25,'\ufeff　＝A,''B,'@test\n"
+    ).encode("utf-8")
+    budget = DetailedInteractionBudget(max_bytes=len(expected))
+    export_detailed_interactions(structure, edges, str(tmp_path), budget=budget, contact_rows=[contact])
+    path, = tmp_path.glob("*.csv")
+    assert path.read_bytes() == expected
+    assert (budget.rows, budget.bytes) == (1, len(expected))
+    with path.open(encoding="utf-8", newline="") as stream:
+        row, = csv.DictReader(stream)
+    assert (row["Atom_A"].removeprefix("'"), row["Atom_B"].removeprefix("'")) == (contact[5], contact[9])
+
+    too_small = DetailedInteractionBudget(max_bytes=len(expected) - 1)
+    with pytest.raises(InputValidationError, match="DETAILED_INTERACTION_BYTE_LIMIT_EXCEEDED"):
+        export_detailed_interactions(structure, edges, str(tmp_path / "short"),
+                                     budget=too_small, contact_rows=[contact])
+    assert not any((tmp_path / "short").iterdir())
 
 
 def test_row_limit_fails_before_publication_and_is_cumulative(tmp_path: Path) -> None:

@@ -75,6 +75,9 @@ def _run(root, name, files):
     ("hydrogen.pdb", _pdb("3ABC").replace("           P  ", "           H  "), "NO_VALID_CHAINS"),
     ("zero.pdb", _pdb("3ABC").replace("  1.00 20.00", "  0.00 20.00"), "NO_VALID_CHAINS"),
     ("occupancy.pdb", _pdb("3ABC").replace("  1.00 20.00", "   bad 20.00"), "INVALID_ATOM_OCCUPANCY"),
+    ("coordinate.pdb", _pdb("3ABC").replace("   3.000", "  3.000a"), "INVALID_ATOM_COORDINATES"),
+    ("coordinate.cif", gemmi.read_pdb_string(_pdb("3ABC")).make_mmcif_document().as_string()
+     .replace("data_string", "data_3ABC").replace(" 3 0 0 ", " ? 0 0 "), "INVALID_ATOM_COORDINATES"),
     ("duplicate.pdb", _pdb("3ABC").replace(" U B", " U A"), "AMBIGUOUS_ATOM_IDENTITY"),
     ("missing-chain.pdb", _missing_chain_input("pdb"), "MISSING_CHAIN_ID"),
     ("missing-chain.cif", _missing_chain_input("cif"), "MISSING_CHAIN_ID"),
@@ -112,6 +115,18 @@ def test_partial_chain_exclusion_reaches_reports_without_becoming_file_exclusion
     assert "1abc.pdb" in warnings[0]["message"] and "chain 'A'" in warnings[0]["message"]
     for report in [paths.manifest_file, paths.summary_file]:
         assert json.loads(Path(report).read_text())["warnings"] == warnings
+
+
+@pytest.mark.parametrize("element", ["H", "D"])
+def test_hydrogen_only_polymer_chain_uses_the_same_warning_as_zero_occupancy(setup_run, element):
+    from pdb2net.structure_analysis import prepare_structure
+    text = _pdb().replace("           P  ", f"           {element}  ", 1)
+    summary, _, _ = _run(setup_run, "hydrogen", {"1abc.pdb": text})
+    facts = prepare_structure(setup_run / "hydrogen/1abc.pdb")
+    assert len(facts["chains"]) == 1
+    warning, = facts["warnings"]
+    assert warning["code"] == "CHAIN_WITHOUT_CONTACT_ATOMS" and "chain 'A'" in warning["message"]
+    assert warning in summary["warnings"]
 
 
 def test_preparation_retains_exclusion_warnings_and_rejects_empty_structure(setup_run):
@@ -225,6 +240,7 @@ def test_file_diagnostics_are_not_truncated_by_general_warning_limit():
 @pytest.mark.parametrize(("contents", "code"), [
     ("END\n", "NO_VALID_CHAINS"),
     (_missing_chain_input("pdb"), "MISSING_CHAIN_ID"),
+    (_pdb("3ABC").replace("   3.000", "        "), "INVALID_ATOM_COORDINATES"),
 ])
 def test_actual_cli_reports_exclusions_and_exit_status(setup_run, include_good, contents, code):
     root = setup_run

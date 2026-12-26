@@ -33,6 +33,9 @@ SCIENTIFIC_NODE_FIELDS = frozenset(ANNOTATION_FIELDS) | {
     "matched_database", "matched_id", "representative_accession",
     "embedded_annotation_source", "embedded_uniprot_status",
     "embedded_uniprot_accessions",
+    "swissprot_decision", "lineage_check", "alignment_identity_percent",
+    "query_coverage_percent", "search_evalue", "unassigned_reason",
+    "assembly_id", "source_chain_id", "assembly_operator",
 }
 
 CONTACT_COUNTS = ("all_atoms_count", "ca_count", "ca_neighbors", "nn_count", "count")
@@ -79,6 +82,7 @@ STYLE_MAPPING_PROPERTIES = {
         "NODE_FILL_COLOR",
         "NODE_BORDER_COLOR",
         "NODE_BORDER_PAINT",
+        "NODE_BORDER_OPACITY",
         "NODE_BORDER_TRANSPARENCY",
         "NODE_LABEL",
         "NODE_TOOLTIP",
@@ -421,7 +425,7 @@ def extract_canonical_network(cx2_data: Any) -> dict[str, Any]:
             "color_group": _stringify(attrs.get("color_group")),
             "node_color": _clean_value(_node_color(attrs)),
             "attributes": {
-                str(key): _clean_value(value)
+                str(key): value if key == "search_evalue" else _clean_value(value)
                 for key, value in sorted(attrs.items())
                 if key not in {"tooltip"}
             },
@@ -681,7 +685,10 @@ def compare_networks(actual: dict[str, Any], expected: dict[str, Any]) -> dict[s
                 actual_value, expected_value = actual_attrs.get(field), expected_attrs.get(field)
             else:
                 actual_value, expected_value = actual_node.get(field), expected_node.get(field)
-            status = _field_status(actual_value, expected_value)
+            if (field in actual_attrs) != (field in expected_attrs):
+                status = "FAIL"
+            else:
+                status = _field_status(actual_value, expected_value)
             if status == "PASS":
                 continue
             diff = {

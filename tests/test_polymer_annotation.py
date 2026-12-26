@@ -2,9 +2,12 @@
 
 import copy
 
+import gemmi
 import pytest
 
 from pdb2net import data_processor, distances, file_parser, pipeline, uniprot_matcher
+from pdb2net.residue_types import count_polymer_lengths
+from pdb2net.structure_analysis import prepare_structure
 
 
 # Author chain A contains four polymer residues, three ligands and three waters.
@@ -114,7 +117,6 @@ def test_unknown_polymer_residues_remain_x_and_preserve_search_quality_filter(mo
     }
     assert uniprot_matcher.extract_sequence_from_parsed_data(chain) == "AX"
     monkeypatch.setitem(uniprot_matcher.config, "blast", {"max_x_fraction": 0.2})
-    monkeypatch.setitem(uniprot_matcher.config, "diamond", {"enabled": False})
     monkeypatch.setitem(uniprot_matcher.config, "blastp_executable", str(tmp_path / "missing-blastp"))
     monkeypatch.setitem(uniprot_matcher.config, "blast_db_path", str(tmp_path / "missing-db"))
 
@@ -134,6 +136,104 @@ def test_unmarked_internal_residue_records_keep_their_existing_meaning():
     chain = {"residues": [{"resname": name} for name in ["MSE", "UNK", "ALA"]]}
     assert uniprot_matcher.extract_sequence_from_parsed_data(chain) == "MXA"
     assert uniprot_matcher.classify_molecule_type(chain) == "Protein"
+
+
+@pytest.mark.parametrize("extension,blank", [("pdb", "   "), ("cif", "."), ("cif", "?")])
+def test_unnamed_observed_peptide_position_is_one_unknown(tmp_path, extension, blank):
+    source = tmp_path / f"1abc.{extension}"
+    source.write_text(_structure_text(extension, [
+        ("ATOM", name, i, "CA", i * 3., "P", 1)
+        for i, name in enumerate(("ALA", blank, "GLY", "SER"), 1)
+    ]))
+    parsed = pipeline.process_single_file(str(source))
+    chain, = parsed["atom_data"]
+    assert count_polymer_lengths(chain["residues"]) == (4, 0)
+    assert uniprot_matcher.extract_sequence_from_parsed_data(chain) == "AXGS"
+    facts = prepare_structure(source)
+    assert facts["chains"][0]["structure_sequence"] == "AXGS"
+    assert not facts["warnings"]
+
+
+@pytest.mark.parametrize("extension", ["pdb", "cif"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_alternative_residues_share_one_query_position_and_keep_all_atoms(tmp_path, extension, reverse):
+    # Two independent alternatives, a missing position and a modified methionine.
+    # These are observed records only. Position 3 has no coordinates.
+    records = [(1, "ALA", ""), (2, "SER", "A"), (2, "PRO", "B"), (4, "GLU", ""),
+               (5, "MSE", "A"), (5, "MET", "B"), (6, "ILE", "A"), (6, "LEU", "B"), (7, "GLY", "")]
+    if reverse:
+        records.sort(key=lambda r: (r[0], -ord(r[2] or " ")))
+    if extension == "cif":
+        records = records[::2] + records[1::2]
+    source = tmp_path / f"1abc.{extension}"
+    if extension == "pdb":
+        text = "HEADER".ljust(62) + "1ABC\n" + "".join(
+            f"ATOM  {i:5d}  CA {alt or ' '}{name} A{n:4d}    {n * 3.:8.3f}{0.:8.3f}{0.:8.3f}  0.50 20.00           C  \n"
+            for i, (n, name, alt) in enumerate(records, 1)) + "TER\nEND\n"
+    else:
+        text = _structure_text("cif", [("ATOM", name, n, "CA", n * 3., "P", 1) for n, name, _ in records])
+        for n, name, alt in records:
+            if alt:
+                text = text.replace(f"CA . {name} P", f"CA {alt} {name} P")
+    source.write_text(text)
+    parsed = pipeline.process_single_file(str(source))
+    chain, = parsed["atom_data"]
+    assert len(chain["residues"]) == 9
+    assert len(distances.extract_coordinates(chain, "all_atoms")) == 9
+    assert uniprot_matcher.extract_sequence_from_parsed_data(chain) == "AXEMXG"
+    assert uniprot_matcher._prepare_blast_sequence(chain) == ("AXEMXG", False)
+    assert count_polymer_lengths(chain["residues"]) == (6, 0)
+    facts = prepare_structure(source)
+    saved, = facts["chains"]
+    assert (saved["structure_sequence"], saved["aa_len"]) == ("AXEMXG", 6)
+    warning, = facts["warnings"]
+    assert warning["code"] == "AMBIGUOUS_POLYMER_POSITIONS" and "2" in warning["message"]
+    assert facts["warnings"] == parsed["input_warnings"]
+
+
+def test_positions_keep_insertions_subchains_and_missing_labels_separate():
+    def residue(name, number, insertion="", subchain="A", label=None):
+        return dict(residue_name=name, residue_number=number, polymer_type="PeptideL", is_polymer=True,
+                    insertion_code=insertion, subchain=subchain, label_seq_id=label)
+
+    # A has no reliable label order. Its nonmonotone author numbers and
+    # insertion code must retain their first-seen order. B restarts numbering.
+    entries = [residue("VAL", 30, label=2), residue("MET", 1), residue("GLY", 1, "A"),
+               residue("MSE", 1), residue("SER", 1, subchain="B", label=2),
+               residue("ALA", 30, subchain="B", label=1)]
+    assert uniprot_matcher.extract_sequence_from_parsed_data({"residues": entries}) == "VMGAS"
+    assert count_polymer_lengths(entries) == (5, 0)
+    # Distinct polymer positions may reuse an author number. Conversely,
+    # a repeated label must not erase a separate author insertion.
+    for entries in ([residue("GLY", 7, label=2), residue("ALA", 7, label=1)],
+                    [residue("ALA", 7, label=1), residue("GLY", 7, "B", label=1)]):
+        assert uniprot_matcher.extract_sequence_from_parsed_data({"residues": entries}) == "AG"
+        assert count_polymer_lengths(entries) == (2, 0)
+
+
+def test_partial_assembly_copies_share_only_the_selected_sequence(tmp_path):
+    # One author chain with two polymer subchains. Assembly 1 copies P only.
+    text = _structure_text("cif", [
+        ("ATOM", "ALA", 1, "CA", 0., "P", 1),
+        ("ATOM", "SER", 2, "CA", 1., "P", 1),
+        ("ATOM", "PRO", 2, "CA", 2., "P", 1),
+        ("ATOM", "GLY", 3, "CA", 3., "Q", 1),
+    ]).replace("P 1\nL1", "P 1\nQ 1\nL1").replace("CA . SER", "CA A SER").replace("CA . PRO", "CA B PRO")
+    block = gemmi.cif.read_string(text)[0]
+    block.set_mmcif_category("_pdbx_struct_assembly.", {"id": ["1"]})
+    block.set_mmcif_category("_pdbx_struct_assembly_gen.", {
+        "assembly_id": ["1"], "asym_id_list": ["P"], "oper_expression": ["1,2"],
+    })
+    block.set_mmcif_category("_pdbx_struct_oper_list.", {
+        "id": ["1", "2"], **{f"matrix[{r}][{c}]": [str(int(r == c))] * 2 for r in (1, 2, 3) for c in (1, 2, 3)},
+        "vector[1]": ["0", "4"], "vector[2]": ["0", "0"], "vector[3]": ["0", "0"],
+    })
+    path = tmp_path / "1abc.cif"
+    path.write_text(block.as_string())
+    facts = prepare_structure(path)
+    assert [(c["structure_sequence"], c["aa_len"]) for c in facts["chains"]] == [
+        ("AXG", 3), ("AX", 2), ("AX", 2)]
+    assert len(facts["warnings"]) == 1 and "1 observed polymer position " in facts["warnings"][0]["message"]
 
 
 @pytest.mark.parametrize(("residue", "sequence", "query", "eligible"), [
@@ -170,7 +270,6 @@ def test_nonpolymer_nucleotide_with_empty_query_does_not_require_blast(tmp_path,
     assert uniprot_matcher.extract_sequence_from_parsed_data(chain) == ""
     assert uniprot_matcher.classify_molecule_type(chain) == "Unknown"
     monkeypatch.setitem(pipeline.config, "blastp_executable", str(tmp_path / "missing-blastp"))
-    monkeypatch.setitem(pipeline.config, "diamond", {"enabled": False})
 
     assert pipeline._blast_fallback_needed([structure]) is False
     pipeline._validate_blast_ready_if_needed([structure])

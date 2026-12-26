@@ -1,8 +1,7 @@
 """Report whether the local environment can run PDB2Net.
 
-This script imports only the standard-library configuration loader, so it can
-still run when scientific project dependencies are missing. It is intended as
-a quick pre-flight check before running small fixtures or the full pipeline.
+Check the Python dependencies before importing the scientific pipeline so
+the script can still report missing packages.
 """
 
 from __future__ import annotations
@@ -21,6 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from pdb2net.config_loader import ConfigError, load_config  # noqa: E402
+from pdb2net.input_contract import InputValidationError  # noqa: E402
 
 PYTHON_IMPORTS = {
     "biopython": "Bio",
@@ -80,7 +80,7 @@ def _supported_structure_file(name: str) -> bool:
     filename = name.lower()
     if filename.endswith(".gz"):
         filename = filename[:-3]
-    return filename.endswith(STRUCTURE_SUFFIXES)
+    return os.path.splitext(filename)[1] in STRUCTURE_SUFFIXES
 
 
 def _input_directory_ready(path: Path | None) -> bool:
@@ -173,7 +173,11 @@ def main() -> int:
 
     try:
         cfg = load_config()
-    except ConfigError as exc:
+        if python_version_ok and not missing_python:
+            from pdb2net.pipeline import _validate_analysis_config
+
+            _validate_analysis_config(cfg)
+    except (ConfigError, InputValidationError) as exc:
         print(f"Configuration error: {exc}")
         return 1
 
@@ -224,24 +228,6 @@ def main() -> int:
         blast_fallback_issues.append("blast_db_path")
     print(f"  blast_db_path: {blast_db_path or 'missing'} ({_status(blast_db_ok)})")
 
-    diamond_cfg = cfg.get("diamond", {}) if isinstance(cfg.get("diamond", {}), dict) else {}
-    diamond_fallback_issues = []
-    if diamond_cfg.get("enabled"):
-        diamond_executable = str(diamond_cfg.get("executable") or "diamond")
-        diamond_db = _expand_path(diamond_cfg.get("uniref90_db_path"))
-        diamond_found = _find_executable(diamond_executable)
-        diamond_db_ok = bool(diamond_db) and (
-            _readable_file(diamond_db)
-            or _readable_file(Path(str(diamond_db) + ".dmnd"))
-        )
-        if not diamond_found:
-            diamond_fallback_issues.append("diamond")
-        if not diamond_db_ok:
-            diamond_fallback_issues.append("diamond.uniref90_db_path")
-        print(f"  diamond_executable: {diamond_executable} ({diamond_found or 'missing'})")
-        print(f"  diamond.uniref90_db_path: {diamond_db or 'missing'} ({_status(bool(diamond_db_ok))})")
-    else:
-        print("  diamond_uniref90: disabled")
     print()
 
     missing_active_optional = []
@@ -265,11 +251,6 @@ def main() -> int:
         print(
             "BLAST database rebuild is unavailable; an existing complete database remains usable: "
             + ", ".join(blast_setup_issues)
-        )
-    if diamond_fallback_issues:
-        print(
-            "DIAMOND fallback is enabled but not ready; this is non-fatal for inputs that do not require fallback: "
-            + ", ".join(diamond_fallback_issues)
         )
     if missing_active_optional:
         print(

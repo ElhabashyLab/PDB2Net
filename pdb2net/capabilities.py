@@ -41,7 +41,6 @@ def capability_document() -> dict[str, Any]:
             "headless_cx2",
             "detailed_interactions",
             "embedded_sifts",
-            "diamond_uniref90",
             "prepared_structure_analysis",
             "mixed_structure_analysis",
             "biological_assemblies",

@@ -12,7 +12,12 @@ its store, updates and strictly read-only runtime retrieval.
 
 ## Recommended Worker Command
 
+Configure the [reference paths](#required-configuration) first. Both
+commands require a nonempty `reference_manifest_id` for `--web-output-dir`.
+Replace the example value with the ID of the active reference generation.
+
 ```bash
+PDB2NET_REFERENCE_MANIFEST_ID=example-refs-v1-blastp-2.16.0 \
 pdb2net run \
   --input-dir /path/to/job/inputs \
   --output-dir /path/to/job/work \
@@ -27,6 +32,7 @@ The module form is useful for local development or transitional deployments
 where the console script is not installed:
 
 ```bash
+PDB2NET_REFERENCE_MANIFEST_ID=example-refs-v1-blastp-2.16.0 \
 python3 -m pdb2net run \
   --input-dir /path/to/job/inputs \
   --output-dir /path/to/job/work \
@@ -53,6 +59,11 @@ output contract, prepared-facts schema, available commands, input
 formats, network outputs, model policies, and relevant features. The probe does not
 load machine-local configuration or inspect reference data.
 
+`input_formats` lists `.pdb`, `.cif`, `.mmcif`, `.pdb.gz`, `.cif.gz`,
+and `.mmcif.gz` for Web and MCP uploads.
+The Core file reader and local CLI also accept PDB files named `.ent`
+or `.ent.gz`. These two aliases are outside the server handshake.
+
 Capability schema 4 is intentionally small. Integrations check the required
 scalar contract versions and that their required command, format, output,
 policy, and feature members are present. They do not compare the complete JSON
@@ -68,6 +79,8 @@ publishes each CSV only after the complete file has been written successfully.
 Before opening a table, Core checks the filtered contact counts against the
 remaining row budget. An interaction shared by several requested assemblies
 contributes once per matching table. Byte limits include headers.
+Exact-source reuse preserves upload priority for this budget. Explicit
+prepared IDs follow uploads in request order.
 
 For web output with networks requested, a row or byte overflow omits the
 affected input's contact tables as a group. Completed tables and networks
@@ -120,6 +133,10 @@ environment variables. `pdb2net/configs/config.local.json` is acceptable for a
 local workstation checkout, but should not be used as the production deployment
 mechanism for installed worker packages.
 
+- `PDB2NET_REFERENCE_MANIFEST_ID` or `reference_manifest_id` in JSON identifies
+  the [immutable reference generation](runtime-reference-decisions.md),
+  including search tool versions. Web output requires this value even when
+  all reference paths are set. Core reports it as `references.manifest_id`.
 - `PDB2NET_PDB_FASTA`: `pdb_seqres.txt`
 - `PDB2NET_SIFTS_TSV`: `pdb_chain_uniprot.tsv`
 - `PDB2NET_UNIPROT_FASTA`: Swiss-Prot FASTA
@@ -131,17 +148,9 @@ mechanism for installed worker packages.
 - `PDB2NET_BLASTP`: `blastp` executable path or command name
 - `PDB2NET_BLAST_CACHE_PATH`: writable SQLite cache path, recommended for
   server deployments
-- Optional DIAMOND/UniRef90 fallback:
-  - `PDB2NET_DIAMOND_ENABLED=true`
-  - `PDB2NET_DIAMOND`: `diamond` executable path or command name
-  - `PDB2NET_DIAMOND_UNIREF90_DB`: local UniRef90 `.dmnd` path or prefix
 
 Use `--headless` or `PDB2NET_OPEN_IN_CYTOSCAPE=false` for web jobs. A running
 Cytoscape desktop UI should not be required on servers.
-
-If DIAMOND/UniRef90 is enabled, the worker image or host must provision the
-DIAMOND executable and database ahead of time. PDB2Net validates the configured
-paths but does not download UniRef90 or build the `.dmnd` database.
 
 For public workers, set hard limits in the server-controlled JSON configuration.
 The package defaults are `null` (unlimited) for backward compatibility:
@@ -228,6 +237,8 @@ defaults to `["cx2"]`. Detailed atom tables remain in `interaction_csv_files`.
 When publishing networks with `--web-output-dir`, include `cx2` in the list.
 Additional formats stay in the local run directory. The web output contract
 is 3.2 and carries only CX2 networks and the optional atom tables.
+For contact tables, follow the [CSV decoding rules](../README.md#reading-csv-files)
+before matching identifiers to CX2. The eleven columns are unchanged.
 
 When `--web-output-dir` is provided, PDB2Net also creates a stable
 user-facing structure:
@@ -245,11 +256,18 @@ The Web output path must be absent or an existing empty regular directory.
 Core reserves it before processing, accepts the empty directory created by the
 worker, and rejects a non-empty target without modifying its existing files.
 Workers and standalone callers must use a fresh Web output path for every run.
+The internal and public roots must be disjoint after path resolution.
+An overlap or an already populated explicit run path fails before writing
+reports there. Treat the process exit code as authoritative when no new
+summary can be published.
 
 A failed-run summary is diagnostic-only and lists no public networks or
 interaction tables. If publication fails partway through, Core removes the
-partial copies created by that attempt; internal run artifacts remain available
-for diagnosis.
+partial copies created by that attempt, including on an interrupt during
+copying. Internal run artifacts remain available for diagnosis.
+The public report uses short error messages derived from the error code.
+The internal manifest keeps the original exception text, which can include
+local paths. Keep this manifest private.
 
 The `biological_assemblies` and `model_position` capabilities identify support
 for [coordinate selection](network-semantics-decision.md). Successful inputs
@@ -277,6 +295,9 @@ also includes `output_contract_version` and `pdb2net_version` so workers can
 detect the structure they are reading. The `config` object mirrors the relevant
 runtime settings from the internal `run_summary.json`, which lets a web UI show
 the exact defaults or advanced settings used for a job.
+If analysis rejects the configuration before a validated snapshot exists,
+the diagnostic report contains an empty `config` object. A settings file that
+cannot be read or decoded can stop the CLI before it creates any output.
 
 The four network projections and their model restrictions are described in the
 [README](../README.md#what-the-four-network-outputs-mean). Cross-file `identity`
@@ -307,6 +328,13 @@ uses the ordinary `INPUT_FILE_SKIPPED` warning and needs no adapter-specific
 classification or additional UI. Preparation rejects this cause; an adapter
 must not expose an incomplete structure as available.
 
+`INVALID_ATOM_COORDINATES` identifies a missing Cartesian column in an mmCIF
+atom table or a missing, malformed or nonfinite coordinate of a contact atom
+in a selected model. The raw input is omitted with `INPUT_FILE_SKIPPED` and
+the cause in its message. Other usable inputs continue. With no usable
+inputs, the job fails and retains the diagnostics. Preparation must not
+publish an incomplete structure or substitute zero for a missing coordinate.
+
 Q01 uses the same fields for `INVALID_ATOM_OCCUPANCY` and
 `AMBIGUOUS_ATOM_IDENTITY` file exclusions. If other chains remain usable,
 `CHAIN_WITHOUT_CONTACT_ATOMS` describes the omitted chain and model in an
@@ -315,6 +343,29 @@ the existing warning list, without counting it as an omitted file. Explicit
 zero occupancy and excluded ligands do not individually produce warnings;
 missing occupancy is accepted silently. Contact and CSV semantics are described
 in the [README](../README.md). CSV columns and public contracts are unchanged.
+
+`MMCIF_ATOM_LABEL_FALLBACK` is an ordinary warning for an analyzed mmCIF
+file. Its count covers source atom rows with a missing chemical name and an
+available author name. C-alpha selection falls back to the author name for
+those rows. Core emits one warning per affected file on raw and prepared
+runs, subject to the public summary limit below.
+Different, valid author and chemical names alone produce no warning.
+
+`INVALID_EMBEDDED_SIFTS_SEGMENT` reports discarded mapping evidence, including
+contradictory author chains or entity identifiers. `PARTIAL_SIFTS_MAPPING`
+identifies an observed gap in the selected assignment. Protein edges and
+contact CSV identifiers still describe whole chains. See
+[partial mappings](network-semantics-decision.md#partial-sifts-mappings).
+Conflicting prediction identifiers can produce `AMBIGUOUS_UNIPROT_IDENTITY`
+or `UNIPROT_FILENAME_DBREF_MISMATCH`. Eligible unassigned chains proceed
+through sequence search. These warnings do not denote skipped files.
+
+`AMBIGUOUS_POLYMER_POSITIONS` reports the number of observed source positions
+with different normalized residue identities in the retained chains of the
+selected models. Each counts once for length and contributes one `X` to
+the structural search sequence. Core emits one ordinary warning per affected
+file before assembly copies are generated. The input remains analyzed and all
+eligible atom alternatives still participate in contacts.
 
 A file within the fixed finite-negative-occupancy allowance remains an analyzed
 input. `NEGATIVE_OCCUPANCY_ATOMS_SKIPPED` reports omitted atom positions, not an
@@ -368,8 +419,6 @@ Use the existing summary and artifacts together. No additional report is require
   optional taxonomy digest. Query coverage is a base minimum. For hits
   at least 40 bits and five identity percentage points above their respective
   minima, coverage may fall five percentage points below that base.
-  `annotations.diamond.enabled` identifies whether
-  the optional fallback was enabled.
 - `annotations.uniprot_assigned`, `uniprot_unassigned` and
   `unassigned_by_reason` distinguish actual IDs from other annotations.
   Each retained chain instance counts once, including copies. Consult
@@ -401,10 +450,10 @@ depends on annotations in the supplied structures or selected store generation;
 Core does not prescribe a particular archive or application selector. The
 default is UniProt, with Pfam, CATH and SCOP2 available as additional fields.
 Other useful advanced settings are
-distance/contact thresholds, selected network types, detailed interaction
-export, and the optional DIAMOND/UniRef90 fallback.
+distance/contact thresholds, selected network types and detailed interaction
+export.
 Do not pass arbitrary user-provided shell strings to PDB2Net. Keep reference
-data paths, DIAMOND database paths, and executable paths server-controlled.
+data paths and executable paths server-controlled.
 
 ## Notes For Workers
 
@@ -415,8 +464,7 @@ data paths, DIAMOND database paths, and executable paths server-controlled.
   `outputs/summary.json` or the internal `run_summary.json` when present.
 - For exit 0, inspect warnings as well as status; expose excluded inputs instead
   of presenting the analyzed subset as a complete submitted dataset.
-- Keep large reference datasets, BLAST databases, and DIAMOND databases outside
-  git.
+- Keep large reference datasets and BLAST databases outside Git.
 
 
 ### Reference-independent input identity inspection

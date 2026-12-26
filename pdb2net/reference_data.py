@@ -41,7 +41,7 @@ def load_valid_pdb_ids(pdb_fasta_path: str) -> set[str]:
 def load_pdb_fasta(pdb_fasta_path: str) -> Dict[str, Dict[str, str]]:
     """Parse pdb_seqres.txt-like FASTA and return per-chain info/sequences."""
     pdb_sequences: Dict[str, Dict[str, str]] = {}
-    with open(pdb_fasta_path, "r", encoding="utf-8", errors="ignore") as handle:
+    with open(pdb_fasta_path, "r", encoding="utf-8") as handle:
         current_key: Optional[str] = None
         current_seq: List[str] = []
         for line in handle:
@@ -76,7 +76,6 @@ class _ReferenceLines:
     def __init__(self, path: str, kind: str):
         self.path = path
         self.kind = kind
-        self.errors = "strict" if kind == "uniprot" else "ignore"
         self.scanned = False
         self.indexed = False
         self.offsets = None
@@ -104,19 +103,16 @@ class _ReferenceLines:
                         continue
                     key = _uniprot_title_key(raw[1:].decode("utf-8").rstrip())
                 elif self.kind == "pdb":
-                    if raw[0] != ord(">") and raw[0] < 128:
+                    if raw[0] != ord(">"):
                         continue
-                    # Match the streaming reader even when it ignores an invalid prefix.
-                    line = raw.decode("utf-8", "ignore")
-                    if not line.startswith(">"):
-                        continue
+                    line = raw.decode("utf-8")
                     token = line.split(None, 1)[0][1:]
                     parsed = _split_structure_chain_token(token)
                     if not parsed:
                         continue
                     key = parsed[0].lower()
                 else:
-                    key = raw.partition(b"\t")[0].decode("utf-8", "ignore").strip().lower()
+                    key = raw.partition(b"\t")[0].decode("utf-8").strip().lower()
                     if key.startswith("#") or key == "pdb":
                         key = None  # Include headers in their original order.
                 hashes.append(hash(key))
@@ -131,7 +127,7 @@ class _ReferenceLines:
             self.offsets = self._index()
             self.indexed = True
         if wanted is None or self.offsets is None:
-            with open(self.path, encoding="utf-8", errors=self.errors) as source:
+            with open(self.path, encoding="utf-8") as source:
                 yield from source
             self.scanned = True
             return
@@ -145,7 +141,7 @@ class _ReferenceLines:
         with open(self.path, "rb") as source:
             for offset in sorted(positions):
                 source.seek(int(offset))
-                yield source.readline().decode("utf-8", self.errors)
+                yield source.readline().decode("utf-8")
 
 
 @lru_cache(maxsize=3)

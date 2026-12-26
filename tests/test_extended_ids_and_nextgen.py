@@ -10,7 +10,7 @@ import pytest
 
 from pdb2net.structure_analysis import prepare_structure
 from pdb2net.structure_facts import materialize_facts, profile_id
-from pdb2net import network_annotations
+from pdb2net import file_parser, network_annotations
 from pdb2net import unknown_molecule_uniprot
 from pdb2net.config_loader import config
 from pdb2net.cytoscape import generate_nodes_from_atom_data
@@ -309,6 +309,8 @@ def test_real_embedded_segments_still_enforce_their_own_row_limit(
     [
         ("_pdbx_poly_seq_scheme.", "asym_id", "pdb_strand_id", "EMBEDDED_ANNOTATION_LIMIT_EXCEEDED"),
         ("_atom_site.", "label_asym_id", "auth_asym_id", "STRUCTURE_ATOM_LIMIT_EXCEEDED"),
+        ("_STRUCT_ASYM.", "ID", "ENTITY_ID", "EMBEDDED_ANNOTATION_LIMIT_EXCEEDED"),
+        ("_entity_poly.", "entity_id", "type", "EMBEDDED_ANNOTATION_LIMIT_EXCEEDED"),
     ],
 )
 def test_chain_mapping_has_a_separate_finite_row_budget(
@@ -324,48 +326,119 @@ def test_chain_mapping_has_a_separate_finite_row_budget(
     assert error.value.code == error_code
 
 
-@pytest.mark.parametrize(
-    "author,expected",
-    [("E", "E"), ("'E'", "E"), ('"E"', "E"), ("?", "F"), ("'.'", "F"), (".", "False")],
-)
-def test_chain_column_views_preserve_category_token_interpretation(author: str, expected: str) -> None:
-    # Preserve the existing Gemmi category-decoding behavior, including its
-    # unquoted '.' -> False conversion, rather than change mapping semantics.
-    content = (
-        "data_probe\nloop_\n_pdbx_poly_seq_scheme.asym_id\n"
-        f"_pdbx_poly_seq_scheme.pdb_strand_id\n'A' {author}\n"
-        "loop_\n_atom_site.label_asym_id\n_atom_site.auth_asym_id\n\"A\" F\n"
+@pytest.mark.parametrize("author", ["E", "'E'", '"E"', "?", "'.'", "."])
+def test_missing_scheme_author_allows_atom_site_fallback(author: str) -> None:
+    content = NEXTGEN_8ALY.read_text().replace(" E . n", f" {author} . n")
+    extracted = extract_embedded_annotations(gemmi.cif.read_string(content).sole_block())
+    assert extracted["by_chain"]["E"]["uniprot"][0]["accession"] == "Q9H2K2"
+    assert not extracted["warnings"]
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_sifts_tag_case_preserves_evidence_and_ambiguity(tmp_path, monkeypatch, chunked):
+    source = tmp_path / NEXTGEN_8ALY.name
+    content = NEXTGEN_8ALY.read_text().replace(
+        "1 A Q9H2K2", "1 A p12345 2 1 1 2 12 13 y 1.0\n1 A Q9H2K2"
     )
-    assert network_annotations._label_to_author_chains(
-        gemmi.cif.read_string(content).sole_block()
-    ) == {"A": (expected,)}
+    monkeypatch.setitem(config["network_annotations"], "use_embedded_sifts", True)
+    if chunked:
+        monkeypatch.setattr(file_parser, "LARGE_CIF_BYTES", 1)
+    evidence = []
+    for text in (content, re.sub(r"^_\S+", lambda m: m[0].upper(), content, flags=re.MULTILINE)):
+        assert bool(file_parser._coordinate_bounds(text.encode())) == chunked
+        source.write_text(text)
+        for result in (process_single_file(str(source)), materialize_facts(prepare_structure(source))):
+            chain, = result["atom_data"]
+            assert chain["embedded_uniprot_status"] == "ambiguous_multi_mapping"
+            assert chain["embedded_uniprot_accessions"] == ["P12345", "Q9H2K2"]
+            assert chain["uniprot_id"] is None
+            assert not result["input_warnings"]
+            evidence.append(chain["embedded_annotations"])
+    assert all(item == evidence[0] for item in evidence)
+    assert {s["accession"] for s in evidence[0]["uniprot"]} == {"p12345", "Q9H2K2"}
+    assert evidence[0]["pfam"][0]["source_database"] == "Pfam"
 
 
-@pytest.mark.parametrize(
-    "tag",
-    ["_pdbx_poly_seq_scheme.ASYM_ID", "_pdbx_poly_seq_scheme.PDB_STRAND_ID",
-     "_atom_site.LABEL_ASYM_ID", "_atom_site.AUTH_ASYM_ID"],
-)
-def test_chain_column_suffix_case_does_not_change_existing_mapping(tag: str) -> None:
-    content = "data_probe\n"
-    scheme = tag.startswith("_pdbx_poly_seq_scheme.")
-    if scheme:
-        content += "loop_\n_pdbx_poly_seq_scheme.asym_id\n_pdbx_poly_seq_scheme.pdb_strand_id\nA B\n"
-    content += "loop_\n_atom_site.label_asym_id\n_atom_site.auth_asym_id\nA F\n"
-    content = content.replace(tag.lower(), tag)
-    assert network_annotations._label_to_author_chains(
-        gemmi.cif.read_string(content).sole_block()
-    ) == ({"A": ("F",)} if scheme else {})
+@pytest.mark.parametrize("marker", [".", "?"])
+@pytest.mark.parametrize("field", ["entity_id", "asym_id", "segment_id", "instance_id", "accession"])
+def test_missing_sifts_keys_discard_segments_from_every_database(marker, field):
+    block = gemmi.cif.read_string(_enriched_mmcif()).sole_block()
+    for category, accession in (("unp", "unp_acc"), ("xref_db", "xref_db_acc")):
+        key = accession if field == "accession" else field
+        values = block.find_values(f"_pdbx_sifts_{category}_segments.{key}")
+        for index in range(len(values)):
+            values[index] = marker
+    extracted = extract_embedded_annotations(block)
+    assert extracted["by_chain"] == {}
+    assert extracted["invalid_segment_count"] == 4
+    assert {warning["code"] for warning in extracted["warnings"]} == {"INVALID_EMBEDDED_SIFTS_SEGMENT"}
 
 
-@pytest.mark.parametrize(
-    "prefix,label,author",
-    [("_PDBX_POLY_SEQ_SCHEME.", "asym_id", "pdb_strand_id"),
-     ("_ATOM_SITE.", "label_asym_id", "auth_asym_id")],
-)
-def test_chain_mapping_keeps_case_insensitive_category_prefixes(prefix, label, author) -> None:
-    block = gemmi.cif.read_string(f"data_probe\nloop_\n{prefix}{label}\n{prefix}{author}\nA E\n").sole_block()
-    assert network_annotations._label_to_author_chains(block) == {"A": ("E",)}
+@pytest.mark.parametrize("row", [". A P12345 1", "1 A P12345 .", "99 A P12345 1"])
+def test_invalid_embedded_uniprot_preserves_pfam_and_external_fallback(tmp_path, monkeypatch, row):
+    source = tmp_path / NEXTGEN_8ALY.name
+    source.write_text(NEXTGEN_8ALY.read_text().replace("1 A Q9H2K2 1", row))
+    refs = NEXTGEN_8ALY.parents[1] / "core_reference" / "references"
+    monkeypatch.setitem(config, "sifts_tsv_path", str(refs / "sifts.tsv"))
+    monkeypatch.setitem(config, "uniprot_fasta_path", str(refs / "swissprot.fasta"))
+    for result in (process_single_file(str(source)), materialize_facts(prepare_structure(source))):
+        chain, = result["atom_data"]
+        assert set(chain["embedded_annotations"]) == {"pfam"}
+        assert not chain.get("uniprot_id")
+        unknown_molecule_uniprot.process_molecule_info([result], pdb_fasta_headers={})
+        assert (chain["annotation_source"], chain["uniprot_id"]) == ("sifts", "Q9H2K2")
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("before,after", [
+    ("1 A ", "99 A "),  # SIFTS points to a different entity.
+    ("1 A ", "1 a "),  # Label IDs are case-sensitive.
+    (" E . n", " e . n"),  # The scheme and the author chain disagree.
+    ("PHE A 1 13 ?", "PHE A 2 13 ?"),  # Atom-site conflict.
+    ("A 1 12 ASP", "A 2 12 ASP"),  # Polymer scheme conflict.
+    ("_entry.id 8ALY", "_entry.id 8ALY\n_STRUCT_ASYM.ID A\n_STRUCT_ASYM.ENTITY_ID 2"),
+])
+def test_conflicting_structural_mapping_never_reaches_prepared_evidence(
+    tmp_path, monkeypatch, chunked, before, after,
+):
+    source = tmp_path / NEXTGEN_8ALY.name
+    source.write_text(NEXTGEN_8ALY.read_text().replace(before, after))
+    if chunked:
+        monkeypatch.setattr(file_parser, "LARGE_CIF_BYTES", 1)
+    for result in (process_single_file(str(source)), materialize_facts(prepare_structure(source))):
+        chain, = result["atom_data"]
+        assert not chain.get("embedded_annotations")
+        assert not chain.get("uniprot_id")
+        assert any(w["code"] == "INVALID_EMBEDDED_SIFTS_SEGMENT" for w in result["input_warnings"])
+
+
+@pytest.mark.parametrize("database", ["uniprot", "pfam", "cath", "scop2"])
+def test_prepared_segments_require_all_ids_and_consistent_entity(tmp_path, database):
+    source = tmp_path / "1abc.cif"
+    source.write_text(_enriched_mmcif())
+    facts = prepare_structure(source)
+    segment, = facts["chains"][0]["embedded_annotations"][database]
+    original = segment.copy()
+    for field in ("label_asym_id", "entity_id", "instance_id", "segment_id", "accession", "chain_id"):
+        for invalid in (None, False, "", " ", ".", "?"):
+            if invalid is None:
+                del segment[field]
+            else:
+                segment[field] = invalid
+            with pytest.raises(InputValidationError) as caught:
+                materialize_facts(facts)
+            assert caught.value.code == "INVALID_STRUCTURE_FACTS"
+        segment.update(original)
+    if database != "uniprot":
+        segment["source_database"] = "Pfam" if database != "pfam" else "CATH"
+        with pytest.raises(InputValidationError, match="INVALID_STRUCTURE_FACTS"):
+            materialize_facts(facts)
+        segment.update(original)
+    for field, invalid in (("chain_id", "z"), ("entity_id", "99")):
+        segment[field] = invalid
+        with pytest.raises(InputValidationError, match="INVALID_STRUCTURE_FACTS"):
+            materialize_facts(facts)
+        segment.update(original)
 
 
 @pytest.mark.parametrize(

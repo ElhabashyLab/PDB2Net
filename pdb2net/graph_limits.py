@@ -14,22 +14,15 @@ def normalize_combined_graph_limits(raw: Mapping[str, Any] | None) -> dict[str, 
     ``None`` means unlimited. Positive integer values are hard caps. The core
     defaults remain unlimited so existing local runs keep their prior behavior.
     """
-    values = raw if isinstance(raw, Mapping) else {}
+    if raw is not None and not isinstance(raw, Mapping):
+        raise ValueError("combined_graph_limits must be a JSON object.")
+    values = raw or {}
     normalized: dict[str, int | None] = {}
     for key in LIMIT_KEYS:
         value = values.get(key)
-        if value in (None, ""):
-            normalized[key] = None
-            continue
-        if isinstance(value, bool):
-            raise ValueError(f"{key} must be a positive integer or null")
-        try:
-            parsed = int(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{key} must be a positive integer or null") from exc
-        if parsed <= 0:
-            raise ValueError(f"{key} must be a positive integer or null")
-        normalized[key] = parsed
+        if value is not None and (type(value) is not int or value < 1):
+            raise ValueError(f"combined_graph_limits.{key} must be a positive integer or null.")
+        normalized[key] = value
     return normalized
 
 

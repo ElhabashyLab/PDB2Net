@@ -9,6 +9,106 @@ import pytest
 from pdb2net import config_loader
 
 
+@pytest.mark.parametrize("filename", ["config.base.json", "config.linux.json", "config.local.json"])
+def test_malformed_layer_cannot_silently_change_settings(tmp_path, monkeypatch, filename):
+    monkeypatch.setattr(config_loader.platform, "system", lambda: "Linux")
+    monkeypatch.setenv("PDB2NET_CONFIG_DIR", str(tmp_path))
+    (tmp_path / filename).write_text('{"distance_thresholds":{"ca_radius":8},}')
+    explicit = tmp_path / "job.json"
+    explicit.write_text('{"open_in_cytoscape":false}')
+
+    with pytest.raises(config_loader.ConfigError, match=filename):
+        config_loader.load_config(explicit_file=explicit)
+
+
+def test_missing_local_file_is_optional_but_present_file_must_be_readable(tmp_path, monkeypatch):
+    monkeypatch.setenv("PDB2NET_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "config.base.json").write_text('{"distance_thresholds":{"ca_radius":8}}')
+    assert config_loader.load_config()["distance_thresholds"]["ca_radius"] == 8
+    (tmp_path / "config.local.json").mkdir()
+    with pytest.raises(config_loader.ConfigError, match="config.local.json"):
+        config_loader.load_config()
+
+
+def test_old_package_config_does_not_override_active_layers(tmp_path, monkeypatch):
+    monkeypatch.setattr(config_loader, "__file__", str(tmp_path / "config_loader.py"))
+    monkeypatch.setenv("PDB2NET_CONFIG_DIR", str(tmp_path / "configs"))
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs/config.local.json").write_text('{"workers":{"parsing":1}}')
+    (tmp_path / "config.json").write_text('{"workers":{"parsing":8}}')
+    assert config_loader.load_config()["workers"]["parsing"] == 1
+
+
+@pytest.mark.parametrize(("section", "key", "invalid"), [
+    ("workers", "parsing", "1"),
+    ("workers", "blast_threads", False),
+    ("workers", "parsing", None),
+    ("workers", "blast_threads", 0),
+    ("resource_limits", "max_detailed_interaction_rows", 9999.75),
+    ("resource_limits", "max_input_files", "2"),
+    ("resource_limits", "min_output_free_bytes", ""),
+    ("combined_graph_limits", "max_nodes", 1.5),
+    ("combined_graph_limits", "max_edges", True),
+    ("blast", "use_blastp_short", "false"),
+    ("blast", "batch_max_fasta_bytes", 0),
+    ("blast", "short_query_length", 2.5),
+    ("blast", "max_x_fraction", float("nan")),
+])
+def test_loader_and_api_reject_the_same_runtime_options(tmp_path, section, key, invalid):
+    from pdb2net import pipeline
+
+    overrides = {section: {key: invalid}}
+    explicit = tmp_path / "job.json"
+    explicit.write_text(json.dumps(overrides))
+    with pytest.raises(config_loader.ConfigError, match=f"{section}.{key}"):
+        config_loader.load_config(explicit_file=explicit)
+    with pytest.raises(ValueError, match=f"{section}.{key}"):
+        pipeline._validate_analysis_config(config_loader.load_config() | overrides)
+
+
+def test_worker_and_limit_validation_respects_later_overrides(tmp_path, monkeypatch):
+    explicit = tmp_path / "job.json"
+    explicit.write_text(json.dumps({
+        "workers": {"parsing": "1", "blast_threads": 2},
+        "resource_limits": {"max_input_files": 2.5},
+        "combined_graph_limits": {"max_edges": False},
+    }))
+    monkeypatch.setenv("PDB2NET_WORKERS_PARSING", "1")
+    monkeypatch.setenv("PDB2NET_WORKERS_BLAST", "auto")
+    monkeypatch.setenv("PDB2NET_MAX_INPUT_FILES", "3")
+    monkeypatch.setenv("PDB2NET_COMBINED_MAX_EDGES", "4")
+    cfg = config_loader.load_config(explicit_file=explicit)
+    assert cfg["workers"] == {"parsing": 1, "blast_threads": "auto"}
+    assert cfg["resource_limits"]["max_input_files"] == 3
+    assert cfg["combined_graph_limits"]["max_edges"] == 4
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize(("section", "key"), [
+    ("blast", "use_blastp_short"), ("blast", "max_target_seqs_default"),
+])
+def test_direct_analysis_rejects_invalid_blast_settings_before_processing(tmp_path, prepared, section, key):
+    from pdb2net.structure_analysis import analyze_mixed, analyze_prepared
+
+    original = dict(config_loader.get_config())
+    cfg = config_loader.load_config()
+    cfg.update(output_path=str(tmp_path / "runs"), open_in_cytoscape=False)
+    cfg[section][key] = "false"
+    web = tmp_path / "web"
+    try:
+        with pytest.raises(config_loader.ConfigError, match=f"{section}.{key}"):
+            if prepared:
+                analyze_prepared([], cfg, web_output_dir=str(web))
+            else:
+                analyze_mixed(tmp_path / "missing", [], cfg, web_output_dir=str(web))
+    finally:
+        config_loader.activate_config(original)
+
+    report = json.loads((web / "summary.json").read_bytes())
+    assert report["status"] == "failed"
+    assert f"{section}.{key}" in report["errors"][0]["message"]
+
+
 @pytest.mark.parametrize("value", [0, -1, True, False, 1.5, "30", float("inf"), [], {}])
 def test_search_timeout_rejects_invalid_json_values(tmp_path, monkeypatch, value):
     monkeypatch.delenv("PDB2NET_SEQUENCE_SEARCH_TIMEOUT_SECONDS", raising=False)
@@ -63,50 +163,29 @@ def test_load_config_does_not_create_output_path(tmp_path: Path, monkeypatch) ->
     assert not output_path.exists()
 
 
-def test_diamond_batch_defaults_are_safe_and_bounded(tmp_path: Path, monkeypatch) -> None:
-    cfg_dir = tmp_path / "configs"
-    cfg_dir.mkdir()
-    (cfg_dir / "config.base.json").write_text("{}", encoding="utf-8")
-    monkeypatch.setenv("PDB2NET_CONFIG_DIR", str(cfg_dir))
-
-    diamond = config_loader.load_config()["diamond"]
-
-    assert diamond["enabled"] is False
-    assert diamond["assign_uniprot_id"] == "never"
-    assert diamond["threads"] == 6
-    assert diamond["iterate"] is True
-    assert diamond["sensitivity"] == "sensitive"
-    assert diamond["block_size"] == 1.0
-    assert diamond["index_chunks"] == 4
-    assert diamond["max_target_seqs"] == 50
-    assert diamond["batch_max_sequences"] == 5000
-    assert diamond["batch_max_fasta_bytes"] == 50 * 1024 * 1024
-
-
 @pytest.mark.parametrize("value", ["false", "true", 0, 1, None, [], {}])
-def test_diamond_enabled_rejects_non_boolean_json(tmp_path, monkeypatch, value):
-    explicit = tmp_path / "diamond.json"
-    explicit.write_text(json.dumps({"diamond": {"enabled": value}}))
-    monkeypatch.delenv("PDB2NET_DIAMOND_ENABLED", raising=False)
+def test_blast_flag_rejects_non_boolean_json(tmp_path, value):
+    explicit = tmp_path / "blast.json"
+    explicit.write_text(json.dumps({"blast": {"use_blastp_short": value}}))
 
-    with pytest.raises(config_loader.ConfigError, match=r"diamond\.enabled must be true or false"):
+    with pytest.raises(config_loader.ConfigError, match=r"blast\.use_blastp_short must be true or false"):
         config_loader.load_config(explicit_file=explicit)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_diamond_boolean_validation_preserves_config_precedence(tmp_path, monkeypatch, enabled):
+def test_boolean_validation_preserves_config_precedence(tmp_path, monkeypatch, enabled):
     lower = tmp_path / "configs"
     lower.mkdir()
-    (lower / "config.base.json").write_text('{"diamond":{"enabled":"invalid"}}')
-    explicit = tmp_path / "diamond.json"
-    explicit.write_text(json.dumps({"diamond": {"enabled": enabled}}))
+    (lower / "config.base.json").write_text('{"open_in_cytoscape":"invalid"}')
+    explicit = tmp_path / "blast.json"
+    explicit.write_text(json.dumps({"open_in_cytoscape": enabled}))
     monkeypatch.setenv("PDB2NET_CONFIG_DIR", str(lower))
-    monkeypatch.delenv("PDB2NET_DIAMOND_ENABLED", raising=False)
 
-    assert config_loader.load_config(explicit_file=explicit)["diamond"]["enabled"] is enabled
-    explicit.write_text('{"diamond":{"enabled":"invalid"}}')
-    monkeypatch.setenv("PDB2NET_DIAMOND_ENABLED", str(enabled).lower())
-    assert config_loader.load_config(explicit_file=explicit)["diamond"]["enabled"] is enabled
+    monkeypatch.delenv("PDB2NET_OPEN_IN_CYTOSCAPE", raising=False)
+    assert config_loader.load_config(explicit_file=explicit)["open_in_cytoscape"] is enabled
+    explicit.write_text('{"open_in_cytoscape":"invalid"}')
+    monkeypatch.setenv("PDB2NET_OPEN_IN_CYTOSCAPE", str(enabled).lower())
+    assert config_loader.load_config(explicit_file=explicit)["open_in_cytoscape"] is enabled
 
 
 def test_detailed_interaction_limits_default_to_unbounded_for_standalone_use(
@@ -166,7 +245,7 @@ def test_environment_paths_are_normalized_after_overrides(
 @pytest.mark.parametrize(
     ("name", "value"),
     [
-        ("PDB2NET_DIAMOND_THREADS", "not-an-integer"),
+        ("PDB2NET_WORKERS_BLAST", "not-an-integer"),
         ("PDB2NET_OPEN_IN_CYTOSCAPE", "maybe"),
         ("PDB2NET_CA_RADIUS", "not-a-number"),
     ],

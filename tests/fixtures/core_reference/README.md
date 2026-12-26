@@ -35,7 +35,7 @@ See `docs/development.md` for external copies, logs and candidate regeneration.
 
 Run format variants separately: they share structure identities. Do not feed
 the whole directory into one raw-file job. The original small NextGen excerpt
-and mini-UniRef90 fixture remain in their existing sibling directories.
+remains in its existing sibling directory.
 
 ## References and provenance
 
@@ -66,7 +66,7 @@ database are not asserted to reproduce a full-production-database search.
 
 `config.json` freezes the scientific settings: 12 Å Cα radius, 5 Å heavy-atom
 radius, ten Cα neighbours for protein/protein, other contact minima one, first
-model by default, headless output and DIAMOND disabled. Explicit test variants
+model by default and headless output. Explicit test variants
 exercise all-model chain output and controlled fallback/reference omissions.
 Machine-specific paths and environment overrides are isolated by test fixtures.
 

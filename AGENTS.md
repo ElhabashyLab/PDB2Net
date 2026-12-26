@@ -59,8 +59,7 @@ Before accessing a deployed instance, read `.local-notes/AGENTS.md` if present.
 - Prefer `.venv/bin/python` when available; otherwise use `python3`. Supported
   verification targets are Python 3.11/3.12. Use the stable `pdb2net` CLI for
   automation; `python3 -m pdb2net` is the module equivalent.
-- Keep automated checks headless (`open_in_cytoscape: false`). DIAMOND/UniRef90
-  remains optional, disabled by default and lower-confidence annotation.
+- Keep automated checks headless (`open_in_cytoscape: false`).
 - Keep fixes scoped, use package-safe imports, and avoid new import-time side
   effects. For scientific corrections, assess internal store/cache fingerprints
   so incompatible saved results cannot be reused silently.

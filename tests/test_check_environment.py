@@ -36,16 +36,17 @@ def _configure_ready_environment(tmp_path: Path, monkeypatch) -> dict[str, Path]
 
     config_dir = tmp_path / "configs"
     config_dir.mkdir()
+    defaults = check_environment.ROOT / "pdb2net/configs/config.base.json"
     (config_dir / "config.base.json").write_text(
         json.dumps(
             {
+                **json.loads(defaults.read_text(encoding="utf-8")),
                 "input_folder_path": str(input_dir),
                 "output_path": str(output_dir),
                 **{key: str(path) for key, path in paths.items()},
                 "blast_db_path": str(blast_db),
                 "blastp_executable": "blastp",
                 "open_in_cytoscape": False,
-                "diamond": {"enabled": False},
             }
         ),
         encoding="utf-8",
@@ -126,6 +127,29 @@ def test_invalid_environment_override_uses_authoritative_config_loader(
     assert "Configuration error:" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(("setting", "value", "message"), [
+    ("PDB2NET_CA_RADIUS", "-1", "INVALID_DISTANCE_THRESHOLDS"),
+    ("PDB2NET_ANNOTATION_TOOLTIP_FIELDS", "unknown", "INVALID_NETWORK_ANNOTATIONS_CONFIG"),
+    ("PDB2NET_WORKERS_PARSING", "1.5", "PDB2NET_WORKERS_PARSING"),
+    ("PDB2NET_MAX_DETAILED_INTERACTION_ROWS", "0", "max_detailed_interaction_rows"),
+    ("PDB2NET_COMBINED_MAX_NODES", "-1", "max_nodes"),
+    ("PDB2NET_WORKERS_BLAST", "0", "PDB2NET_WORKERS_BLAST"),
+])
+def test_invalid_effective_options_fail_preflight(tmp_path, monkeypatch, capsys, setting, value, message):
+    _configure_ready_environment(tmp_path, monkeypatch)
+    monkeypatch.setenv(setting, value)
+
+    assert check_environment.main() == 1
+    assert message in capsys.readouterr().out
+    assert not list((tmp_path / "outputs").iterdir())
+
+
+@pytest.mark.parametrize("filename", [".cif", ".PDB.gz", ".ent", ".mmcif.GZ"])
+def test_suffix_alone_is_not_an_input(tmp_path, filename):
+    (tmp_path / filename).write_bytes(b"fixture")
+    assert not check_environment._input_directory_ready(tmp_path)
+
+
 def test_unsupported_python_version_fails(tmp_path: Path, monkeypatch) -> None:
     _configure_ready_environment(tmp_path, monkeypatch)
     monkeypatch.setattr(check_environment.sys, "version_info", (3, 10, 0))
@@ -186,23 +210,6 @@ def test_enabled_cytoscape_requires_optional_python_extra(
     )
 
     assert check_environment.main() == 1
-
-
-def test_unready_enabled_diamond_is_a_nonfatal_fallback_warning(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
-    _configure_ready_environment(tmp_path, monkeypatch)
-    monkeypatch.setenv("PDB2NET_DIAMOND_ENABLED", "true")
-    monkeypatch.setenv("PDB2NET_DIAMOND_UNIREF90_DB", str(tmp_path / "missing-diamond-db"))
-    monkeypatch.setattr(
-        check_environment,
-        "_find_executable",
-        lambda value: None if str(value) == "diamond" else f"/tools/{value}",
-    )
-
-    assert check_environment.main() == 0
-
-    assert "DIAMOND fallback is enabled but not ready" in capsys.readouterr().out
 
 
 def test_existing_unwritable_output_directory_fails(

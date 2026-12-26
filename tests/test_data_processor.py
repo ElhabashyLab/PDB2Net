@@ -152,9 +152,9 @@ def test_original_coordinates_preserve_supplied_chains(tmp_path, monkeypatch, ex
     text += "REMARK 350 BIOMOLECULE: 1\nREMARK 350 APPLY THE FOLLOWING TO CHAINS: A\n"
     for operation in (1, 2):
         for row in range(3):
-            text += (f"REMARK 350   BIOMT{row+1} {operation:3d}  "
-                     + " ".join(f"{float(i == row):9.6f}" for i in range(3))
-                     + f"     {3. if operation == 2 and row == 1 else 0.:10.5f}\n")
+            text += (f"REMARK 350   BIOMT{row+1} {operation:3d}"
+                     + "".join(f"{float(i == row):10.6f}" for i in range(3))
+                     + f"{3. if operation == 2 and row == 1 else 0.:15.5f}\n")
     text += "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 20.00           C  \nEND\n"
     if extension == "cif":
         document = gemmi.read_pdb_string(text).make_mmcif_document()

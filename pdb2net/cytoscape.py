@@ -506,6 +506,8 @@ def generate_nodes_from_atom_data(atom_data, pdb_id=None):
             details.append(f"Matched ID: {matched_id}")
         if representative_accession and representative_accession != up_id:
             details.append(f"Representative accession: {representative_accession}")
+        if chain.get("sifts_projection_note"):
+            details.append(chain["sifts_projection_note"])
         embedded_metadata = annotation_node_metadata([chain])
         details.extend(embedded_metadata.pop("tooltip_lines", []))
         tooltip = "\n".join(details)

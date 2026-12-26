@@ -9,6 +9,7 @@ import math
 import os
 import re
 import shutil
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -48,6 +49,44 @@ class RunOutputPaths:
     log_file: str
     manifest_file: str
     summary_file: str
+
+
+def validate_output_roots(internal: str, web_output_dir: str | None) -> None:
+    """Keep local manifests and artifacts outside the public directory tree."""
+    if not web_output_dir:
+        return
+    local = Path(internal).resolve()
+    public = Path(web_output_dir).resolve()
+    if local.is_relative_to(public) or public.is_relative_to(local):
+        raise InputValidationError(
+            "OVERLAPPING_OUTPUT_PATHS", "Internal and web output directories must be separate."
+        )
+
+
+def reserve_run_output_paths(paths: RunOutputPaths) -> None:
+    """Claim an unused run directory before consuming any prepared input."""
+    root = Path(paths.run_output_path)
+    directories = (Path(paths.combined_dir), Path(paths.protein_dir), Path(paths.chain_dir), Path(paths.distances_dir))
+    targets = (*directories, Path(paths.log_file), Path(paths.manifest_file), Path(paths.summary_file))
+    if (
+        root.is_symlink() or not root.is_dir()
+        or len(set(targets)) != len(targets)
+        or any(p.parent != root or p.name == ".." for p in targets)
+        or any(p.is_symlink() or not p.is_dir() for p in directories)
+    ):
+        raise InputValidationError(
+            "INVALID_RUN_OUTPUT_PATHS", "Run outputs must use distinct paths in a single regular run directory."
+        )
+    if any(entry not in directories for entry in root.iterdir()) or any(any(p.iterdir()) for p in directories):
+        raise InputValidationError(
+            "RUN_OUTPUT_DIR_NOT_EMPTY", "Prepared analysis requires a fresh, empty run directory."
+        )
+    # Two callers may both have seen the empty layout. The single winner
+    # fills this same file with its eventual success or failure manifest.
+    try:
+        Path(paths.manifest_file).touch(exist_ok=False)
+    except FileExistsError as exc:
+        raise InputValidationError("RUN_OUTPUT_DIR_NOT_EMPTY", "Another run claimed this directory.") from exc
 
 
 def create_run_output_paths(base_output_path: str, timestamp: str | None = None) -> RunOutputPaths:
@@ -228,7 +267,36 @@ def write_run_summary(output_paths: RunOutputPaths, manifest_file: str | None = 
         shutil.copy2(source, output_paths.summary_file)
 
 
-def _copy_unique(source: Path, destination_dir: Path) -> Path:
+def _rollback_publication(created: dict[Path, os.stat_result], error: BaseException) -> None:
+    """Keep the original error and leave files replaced by another writer alone."""
+    for path, identity in reversed(created.items()):
+        try:
+            if os.path.samestat(path.lstat(), identity):
+                path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as cleanup_error:
+            error.add_note(f"Could not remove {path.name} during rollback: {cleanup_error}")
+
+
+@contextmanager
+def _new_public_file(path: Path, created: dict[Path, os.stat_result]):
+    """Register an exclusive creation even if the first stat is interrupted."""
+    with path.open("xb") as handle:
+        try:
+            created[path] = os.fstat(handle.fileno())
+        except BaseException as error:
+            # The descriptor still identifies our file even if another writer
+            # has replaced its name. Recover its identity before closing it.
+            try:
+                created[path] = os.stat(handle.fileno())
+            except OSError as cleanup_error:
+                error.add_note(f"Could not identify {path.name} for rollback: {cleanup_error}")
+            raise
+        yield handle
+
+
+def _copy_unique(source: Path, destination_dir: Path, created: dict[Path, os.stat_result]) -> Path:
     """Copy a file into a flat directory, preserving names unless a collision occurs."""
     if source.is_symlink() or not source.is_file():
         raise InputValidationError(
@@ -237,14 +305,14 @@ def _copy_unique(source: Path, destination_dir: Path) -> Path:
         )
     candidate = destination_dir / source.name
     index = 1
-    while candidate.exists() or candidate.is_symlink():
-        index += 1
-        candidate = destination_dir / f"{source.stem}_{index}{source.suffix}"
-    try:
-        shutil.copy2(source, candidate)
-    except Exception:
-        candidate.unlink(missing_ok=True)
-        raise
+    while True:
+        try:
+            with _new_public_file(candidate, created):
+                break
+        except FileExistsError:
+            index += 1
+            candidate = destination_dir / f"{source.stem}_{index}{source.suffix}"
+    shutil.copy2(source, candidate)
     return candidate
 
 
@@ -338,7 +406,25 @@ def _redact_text(value: object, *, maximum: int = 1_000) -> str:
     return text[:maximum]
 
 
-def _public_diagnostics(entries: object) -> list[dict[str, Any]]:
+def _public_error_message(code: str, message: str) -> str:
+    # Free-form exceptions can include a private filename with no separators.
+    # Keep the original text in the internal run manifest.
+    if code == "ConfigError" and (field := re.match(r"^([a-z_]+(?:\.[a-z_]+)?) must be ", message)):
+        return f"Invalid setting: {field[1]}."
+    return {
+        "RUN_INTERRUPTED": "RUN_INTERRUPTED: Run interrupted by user.",
+        "REFERENCE_FILE_MISSING": "A required reference file is unavailable.",
+        "INPUT_PATH_NOT_FOUND": "The input location is unavailable.",
+        "NO_VALID_INPUT_FILES": "No supported structure files were found.",
+        "NO_VALID_CHAINS": "No usable chains remained. Check the file diagnostics.",
+        "NO_PARSEABLE_STRUCTURES": "No usable structures remained. Check the file diagnostics.",
+        "DUPLICATE_STRUCTURE_IDENTITY": "Two inputs identify the same structure.",
+        "MODEL_UNAVAILABLE": "The requested model is unavailable.",
+        "ASSEMBLY_UNAVAILABLE": "The requested assembly is unavailable.",
+    }.get(code, "Analysis stopped. See the error code for details.")
+
+
+def _public_diagnostics(entries: object, *, errors: bool = False) -> list[dict[str, Any]]:
     if not isinstance(entries, list):
         return []
     public: list[dict[str, Any]] = []
@@ -356,7 +442,10 @@ def _public_diagnostics(entries: object) -> list[dict[str, Any]]:
             if ordinary_count > 100:
                 continue
         code = str(entry.get("code") or "UNKNOWN")[:100]
-        item: dict[str, Any] = {"code": code, "message": _redact_text(entry.get("message"))}
+        message = str(entry.get("message") or "")
+        item: dict[str, Any] = {
+            "code": code, "message": _public_error_message(code, message) if errors else _redact_text(message),
+        }
         if isinstance(entry.get("output"), str):
             item["output"] = _safe_input_label(entry["output"], fallback="output")
         public.append(item)
@@ -479,7 +568,8 @@ def _cx2_counts(path: Path) -> tuple[int, int]:
         if data_type == "boolean":
             return isinstance(value, bool)
         if data_type in {"integer", "long"}:
-            return isinstance(value, int) and not isinstance(value, bool)
+            limit = 2**31 if data_type == "integer" else 2**63
+            return type(value) is int and -limit <= value < limit
         if data_type == "double":
             return (
                 isinstance(value, (int, float))
@@ -537,8 +627,10 @@ def _cx2_counts(path: Path) -> tuple[int, int]:
         if isinstance(edge_id, bool) or not isinstance(edge_id, int) or edge_id != expected_id:
             raise InputValidationError("INVALID_CX2_ARTIFACT", f"CX2 edge IDs are invalid in {path.name}.")
         if (
-            edge.get("s") not in node_ids
-            or edge.get("t") not in node_ids
+            type(edge["s"]) is not int
+            or type(edge["t"]) is not int
+            or edge["s"] not in node_ids
+            or edge["t"] not in node_ids
             or edge.get("s") == edge.get("t")
             or not isinstance(edge.get("v"), dict)
             or "id" in edge["v"]
@@ -702,16 +794,23 @@ def _public_input_metadata(internal_summary: Mapping[str, Any], *, success: bool
     return files, identities, structures
 
 
-def _write_public_summary(path: Path, summary: Mapping[str, Any]) -> None:
+def _write_public_summary(
+    path: Path, summary: Mapping[str, Any], *, created: dict[Path, os.stat_result] | None = None,
+) -> None:
     serialized = json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8") + b"\n"
     if len(serialized) > MAX_WEB_SUMMARY_BYTES:
         raise InputValidationError("WEB_SUMMARY_TOO_LARGE", "Public summary exceeds the 1 MiB contract limit.")
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary_files: dict[Path, os.stat_result] = {}
     try:
-        with temporary.open("wb") as handle:
+        with _new_public_file(temporary, temporary_files) as handle:
             handle.write(serialized)
             handle.flush()
             os.fsync(handle.fileno())
+        if path.exists() or path.is_symlink():
+            raise InputValidationError("WEB_OUTPUT_DIR_NOT_EMPTY", "A public summary already exists.")
+        if created is not None:
+            created[path] = temporary_files[temporary]
         os.replace(temporary, path)
         # Windows cannot open directories this way; the file itself is fsynced
         # above. Preserve directory durability and error propagation on POSIX.
@@ -721,8 +820,9 @@ def _write_public_summary(path: Path, summary: Mapping[str, Any]) -> None:
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
-    finally:
-        temporary.unlink(missing_ok=True)
+    except BaseException as error:
+        _rollback_publication(temporary_files, error)
+        raise
 
 
 def collect_web_outputs(
@@ -732,6 +832,7 @@ def collect_web_outputs(
     web_output_prepared: bool = False,
 ) -> dict[str, Any]:
     """Copy run artifacts into the stable filesystem contract for web workers."""
+    validate_output_roots(output_paths.run_output_path, web_output_dir)
     web_root = Path(web_output_dir)
 
     source_summary = Path(output_paths.summary_file)
@@ -791,21 +892,16 @@ def collect_web_outputs(
         networks_dir, interactions_dir = _reserved_web_output_directories(web_root)
     else:
         networks_dir, interactions_dir = _create_web_output_directories(web_root)
-    copied_paths: list[Path] = []
+    created: dict[Path, os.stat_result] = {}
     summary_path = web_root / "summary.json"
-    summary_existed = summary_path.exists()
-
-    def copy_artifact(source: Path, destination: Path) -> Path:
-        copied = _copy_unique(source, destination)
-        copied_paths.append(copied)
-        return copied
 
     try:
-        copied_network_paths = [copy_artifact(path, networks_dir) for path in network_sources]
-        copied_interaction_paths = [copy_artifact(path, interactions_dir) for path in interaction_sources]
+        copied_network_paths = [_copy_unique(path, networks_dir, created) for path in network_sources]
+        copied_interaction_paths = [_copy_unique(path, interactions_dir, created) for path in interaction_sources]
         runtime_analysis = None
         if generated.get("runtime_analysis"):
-            runtime_analysis = copy_artifact(Path(generated["runtime_analysis"]), web_root).relative_to(web_root).as_posix()
+            runtime = _copy_unique(Path(generated["runtime_analysis"]), web_root, created)
+            runtime_analysis = runtime.relative_to(web_root).as_posix()
         network_artifacts = [
             {"path": path.relative_to(web_root).as_posix(), **metadata}
             for path, metadata in zip(copied_network_paths, network_metadata)
@@ -861,18 +957,14 @@ def collect_web_outputs(
             "resources": internal_summary.get("resources", {}),
             "skipped_outputs": internal_summary.get("skipped_outputs", []),
             "config": _public_config(internal_summary.get("config")),
-            "errors": [] if success else _public_diagnostics(internal_summary.get("errors")),
+            "errors": [] if success else _public_diagnostics(internal_summary.get("errors"), errors=True),
             "warnings": _public_diagnostics(internal_summary.get("warnings")),
         }
 
-        _write_public_summary(summary_path, summary)
+        _write_public_summary(summary_path, summary, created=created)
         return summary
-    except Exception:
-        # Remove only files created by this publication attempt.
-        for path in reversed(copied_paths):
-            path.unlink(missing_ok=True)
-        if not summary_existed:
-            summary_path.unlink(missing_ok=True)
+    except BaseException as error:
+        _rollback_publication(created, error)
         raise
 
 

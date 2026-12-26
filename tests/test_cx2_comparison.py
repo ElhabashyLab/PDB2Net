@@ -61,8 +61,8 @@ def _compare(actual, expected):
 @pytest.mark.parametrize(("field", "value"), [
     ("aa_len", 100000), ("nt_len", 7), ("node_kind", "protein"),
     ("uniprot_id", "Q99999"), ("molecule_name", "Wrong protein"),
-    ("source_chains", "2XYZ:A"), ("annotation_source", "diamond_uniref90"),
-    ("annotation_confidence", "low"), ("matched_id", "UniRef90_Q99999"),
+    ("source_chains", "2XYZ:A"), ("annotation_source", "blastp_swissprot"),
+    ("annotation_confidence", "low"), ("matched_id", "Q99999"),
     ("representative_accession", "Q99999"),
     ("embedded_uniprot_status", "ambiguous_multi_mapping"),
     ("annotation_pfam", "WRONG"), ("annotation_pfam_total", 17),
@@ -80,6 +80,28 @@ def test_missing_scientific_attribute_fails_even_with_matching_tooltip(network, 
     actual = copy.deepcopy(network)
     del _aspects(actual)["nodes"][0]["v"][field]
     assert _compare(actual, network)["status"] == "FAIL"
+
+
+@pytest.mark.parametrize(("field", "original", "changed"), [
+    ("swissprot_decision", "observed_identity95", "unique_full_observed_match"),
+    ("lineage_check", "unknown", "compatible"),
+    ("alignment_identity_percent", 98.2, 98.3),
+    ("query_coverage_percent", 100.0, 95.0),
+    ("search_evalue", 1e-80, 2e-80),
+    ("unassigned_reason", "no_hit", "ambiguous_external_mapping"),
+    ("assembly_id", "A", "a"),
+    ("source_chain_id", "A", "B"),
+    ("assembly_operator", "1", "1*2"),
+])
+def test_missing_or_changed_provenance_fails(network, field, original, changed):
+    baseline = copy.deepcopy(network)
+    _aspects(baseline)["nodes"][0]["v"][field] = original
+    for candidate in (network, copy.deepcopy(baseline)):
+        if candidate is not network:
+            _aspects(candidate)["nodes"][0]["v"][field] = changed
+        comparison_result = _compare(candidate, baseline)
+        assert comparison_result["status"] == "FAIL"
+        assert [d["field"] for d in comparison_result["node_differences"]] == [field]
 
 
 @pytest.mark.parametrize("kind", [
@@ -145,6 +167,24 @@ def test_layout_only_change_remains_a_warning(network):
     result = _compare(actual, network)
     assert result["status"] == "WARN"
     assert result["failures"] == []
+
+
+def test_changed_node_border_opacity_mapping_fails(network):
+    mapping = {
+        "type": "DISCRETE",
+        "definition": {
+            "attribute": "linked_identity_border_transparency",
+            "type": "integer",
+            "map": [{"v": 245, "vp": 245 / 255}],
+        },
+    }
+    network.append({"visualProperties": [{"nodeMapping": {"NODE_BORDER_OPACITY": mapping}}]})
+    actual = copy.deepcopy(network)
+    # Mutate only the expected mapping, leaving the copied graph unchanged.
+    mapping["definition"]["map"][0]["vp"] = 0.5
+    result = _compare(actual, network)
+    assert result["status"] == "FAIL"
+    assert result["style_differences"][0]["path"].endswith("NODE_BORDER_OPACITY.values.245")
 
 
 def test_comparison_cli_writes_failure_report_for_invalid_graph(network, tmp_path):

@@ -57,6 +57,23 @@ def example(path, numbers=(7, 42), *, nmr=False):
     return str(path)
 
 
+@pytest.mark.parametrize("streamed", [False, True])
+def test_nonfinite_assembly_position_is_a_file_local_error(tmp_path, monkeypatch, streamed):
+    from pdb2net import coordinates
+    path = tmp_path / "1abc.cif"
+    block = gemmi.cif.read(example(path, numbers=(1,))).sole_block()
+    block.find_values("_atom_site.Cartn_x")[0] = "1.4e308"
+    block.find_values("_pdbx_struct_oper_list.vector[1]")[0] = "1e308"
+    path.write_text(block.as_string())
+    if streamed:
+        monkeypatch.setattr(coordinates, "MAX_CANDIDATES", 0)
+    for action in (pipeline.process_single_file, prepare_structure):
+        with pytest.raises(InputValidationError, match="INVALID_ATOM_COORDINATES"):
+            action(str(path))
+    config["structure_assembly_policy"] = "asymmetric_unit"
+    assert len(pipeline.process_single_file(str(path))["atom_data"]) == 2
+
+
 @pytest.mark.parametrize("fmt", ["cif", "pdb"])
 def test_dimer_matches_independent_deposited_biomt(fmt):
     source = str(DATA / ("1a8o." + fmt))
@@ -233,6 +250,20 @@ def test_end_to_end_selection(tmp_path, integration_config, model, assembly, net
         assert files == {f.name: f.read_text() for f in (tmp_path / "prepared/interactions").glob("*.csv")}
 
 
+def test_unrepresentable_composed_translation_is_a_file_error(tmp_path):
+    path = example(tmp_path / "1abc.cif", (1,))
+    block = gemmi.cif.read(path).sole_block()
+    ops = {k: v * 2 for k, v in block.get_mmcif_category("_pdbx_struct_oper_list.").items()}
+    ops["id"] = ["1", "2"]
+    # The binary sum is finite, but combining the declared decimals overflows.
+    ops["vector[1]"] = ["1.0606389495687662e307", "1.6916292399054392e308"]
+    block.set_mmcif_category("_pdbx_struct_oper_list.", ops)
+    block.find_values("_pdbx_struct_assembly_gen.oper_expression")[0] = "(1)(2)"
+    Path(path).write_text(block.as_string())
+    with pytest.raises(InputValidationError, match="INVALID_ATOM_COORDINATES"):
+        prepare_structure(path)
+
+
 def test_product_order_and_expansion_limit():
     from pdb2net.coordinates import _operations
 
@@ -246,6 +277,34 @@ def test_product_order_and_expansion_limit():
     assert len(list(_operations("(1-2,1)", ops))) == 2
     with pytest.raises(InputValidationError):
         list(_operations("(1-99999999)", ops))
+
+
+@pytest.mark.parametrize("cutoff", [5., 12.])
+def test_composed_operations_preserve_distinct_boundary_copies(tmp_path, cutoff):
+    from pdb2net.contact_atoms import contact_views, count_contacts, unique_contacts
+
+    path = example(tmp_path / "1abc.cif", (1,))
+    doc = gemmi.cif.read(path)
+    block = doc.sole_block()
+    ops = block.get_mmcif_category("_pdbx_struct_oper_list.")
+    for values in ops.values():
+        values *= 5
+    ops["id"] = list("12345")
+    ops["vector[1]"] = ["0", str(cutoff), "-1e-16", "1e-16", "1e17"]
+    block.set_mmcif_category("_pdbx_struct_oper_list.", ops)
+    # All three products round to the same float. Only the middle one
+    # duplicates the straightforward shift in the second generator.
+    block.set_mmcif_category("_pdbx_struct_assembly_gen.", {
+        "assembly_id": ["Q", "Q", "B2"],
+        "asym_id_list": [block.find_values("_pdbx_struct_assembly_gen.asym_id_list")[0]] * 3,
+        "oper_expression": ["1,2", "(2)(3,1,4)", "5"],
+    })
+    doc.write_file(path)
+    chains = pipeline.process_single_file(path)["atom_data"]
+    assert [c["operator"] for c in chains] == ["1", "2", "2*3", "2*4"]
+    views = list(contact_views(chains)[0].values())
+    assert [count_contacts(views[0], b, cutoff) for b in views[1:]] == [1, 1, 0]
+    assert [len(list(unique_contacts(views[0], b, cutoff))) for b in views[1:]] == [1, 1, 0]
 
 
 @pytest.mark.parametrize("bad", ["missing", "shear", "operator", "chain"])

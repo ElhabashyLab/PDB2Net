@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -35,9 +36,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     run = subparsers.add_parser("run", help="Run PDB2Net on a folder of structure files.")
-    run.add_argument("--input-dir", required=True, help="Folder containing .pdb, .cif, or .mmcif files.")
+    run.add_argument(
+        "--input-dir", required=True,
+        help="Folder containing .pdb, .ent, .cif, .mmcif, .pdb.gz, .ent.gz, .cif.gz or .mmcif.gz files.",
+    )
     run.add_argument("--output-dir", required=True, help="Folder where timestamped internal run output is written.")
-    run.add_argument("--web-output-dir", help="Optional stable output folder with summary.json, networks/, and interactions/.")
+    run.add_argument(
+        "--web-output-dir",
+        help="Optional output folder with summary.json, networks/, and interactions/. "
+             "Requires reference_manifest_id in the config or PDB2NET_REFERENCE_MANIFEST_ID.",
+    )
     run.add_argument("--config", help="Optional JSON config file loaded after local config.")
     run.add_argument("--headless", action="store_true", help="Disable live Cytoscape and write the configured network formats.")
     run.add_argument("--open-in-cytoscape", choices=["true", "false"], help="Explicitly enable or disable Cytoscape UI export.")
@@ -46,67 +54,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--sifts-tsv", help="Path to SIFTS pdb_chain_uniprot.tsv.")
     run.add_argument("--blast-db", help="Folder containing the UniProt BLAST database prefix uniprot_db.")
     run.add_argument("--blastp", help="blastp executable name or path.")
-    run.add_argument("--diamond", help="DIAMOND executable name or path for optional UniRef90 fallback.")
-    run.add_argument("--diamond-uniref90-db", help="DIAMOND UniRef90 database path or prefix for optional fallback.")
-    run.add_argument("--diamond-threads", type=int, help="Threads used by each DIAMOND search process.")
-    run.add_argument("--diamond-block-size", type=float, help="DIAMOND block size in billions of sequence letters.")
-    run.add_argument("--diamond-index-chunks", type=int, help="Number of DIAMOND index chunks.")
-    run.add_argument("--diamond-max-target-seqs", type=int, help="Maximum DIAMOND targets retained per query.")
-    run.add_argument("--diamond-batch-max-sequences", type=int, help="Maximum sequences per DIAMOND query chunk.")
-    run.add_argument("--diamond-batch-max-fasta-bytes", type=int, help="Maximum FASTA bytes per DIAMOND query chunk.")
-    run.add_argument("--diamond-temp-dir", help="Parent directory for DIAMOND temporary query data.")
-    run.add_argument(
-        "--diamond-sensitivity",
-        choices=[
-            "default",
-            "fast",
-            "mid-sensitive",
-            "sensitive",
-            "more-sensitive",
-            "very-sensitive",
-            "ultra-sensitive",
-        ],
-        help="DIAMOND sensitivity mode.",
-    )
-    run.add_argument(
-        "--diamond-assign-uniprot-id",
-        choices=["never", "high_confidence", "always"],
-        help="Whether DIAMOND/UniRef90 fallback hits may populate uniprot_id.",
-    )
     run.add_argument("--ca-radius", type=float, help="C-alpha distance radius in Angstrom.")
     run.add_argument("--all-atoms-radius", type=float, help="All-atoms distance radius in Angstrom.")
     _add_bool_pair(run, "chain-per-pdb", "chain_per_pdb", "Export per-PDB chain networks.")
     _add_bool_pair(run, "protein-per-pdb", "protein_per_pdb", "Export per-PDB protein networks.")
     _add_bool_pair(run, "combined-chain-network", "combined_chain_network", "Export combined chain networks.")
     _add_bool_pair(run, "combined-protein-network", "combined_protein_network", "Export combined protein networks.")
-    diamond_group = run.add_mutually_exclusive_group()
-    diamond_group.add_argument(
-        "--diamond-uniref90",
-        dest="diamond_uniref90",
-        action="store_true",
-        help="Use optional DIAMOND/UniRef90 fallback.",
-    )
-    diamond_group.add_argument(
-        "--no-diamond-uniref90",
-        dest="diamond_uniref90",
-        action="store_false",
-        help="Disable optional DIAMOND/UniRef90 fallback.",
-    )
-    run.set_defaults(diamond_uniref90=None)
-    diamond_iterate_group = run.add_mutually_exclusive_group()
-    diamond_iterate_group.add_argument(
-        "--diamond-iterate",
-        dest="diamond_iterate",
-        action="store_true",
-        help="Enable DIAMOND iterative search.",
-    )
-    diamond_iterate_group.add_argument(
-        "--no-diamond-iterate",
-        dest="diamond_iterate",
-        action="store_false",
-        help="Disable DIAMOND iterative search.",
-    )
-    run.set_defaults(diamond_iterate=None)
     _add_bool_pair(
         run,
         "export-detailed-interactions",
@@ -151,30 +104,6 @@ def _apply_run_overrides(args: argparse.Namespace, config: dict[str, Any]) -> No
         if value:
             config[key] = str(Path(value).expanduser()) if key != "blastp_executable" else value
 
-    config.setdefault("diamond", {})
-    if args.diamond:
-        config["diamond"]["executable"] = args.diamond
-    if args.diamond_uniref90_db:
-        config["diamond"]["uniref90_db_path"] = str(Path(args.diamond_uniref90_db).expanduser())
-    if args.diamond_assign_uniprot_id:
-        config["diamond"]["assign_uniprot_id"] = args.diamond_assign_uniprot_id
-    if args.diamond_uniref90 is not None:
-        config["diamond"]["enabled"] = args.diamond_uniref90
-    diamond_values = {
-        "threads": args.diamond_threads,
-        "block_size": args.diamond_block_size,
-        "index_chunks": args.diamond_index_chunks,
-        "max_target_seqs": args.diamond_max_target_seqs,
-        "batch_max_sequences": args.diamond_batch_max_sequences,
-        "batch_max_fasta_bytes": args.diamond_batch_max_fasta_bytes,
-        "temp_dir": str(Path(args.diamond_temp_dir).expanduser()) if args.diamond_temp_dir else None,
-        "sensitivity": args.diamond_sensitivity,
-        "iterate": args.diamond_iterate,
-    }
-    for key, value in diamond_values.items():
-        if value is not None:
-            config["diamond"][key] = value
-
     if args.headless:
         config["open_in_cytoscape"] = False
     elif args.open_in_cytoscape is not None:
@@ -204,15 +133,18 @@ def _apply_run_overrides(args: argparse.Namespace, config: dict[str, Any]) -> No
 def run_command(args: argparse.Namespace) -> int:
     """Run the pipeline through the config-backed public API."""
     try:
-        from .config_loader import ConfigError, activate_config, load_config
+        from .config_loader import ConfigError, _load_config_layers, activate_config, validate_runtime_options
 
-        loaded = load_config(explicit_file=args.config)
+        loaded = _load_config_layers(explicit_file=args.config)
         _apply_run_overrides(args, loaded)
+        validate_runtime_options(loaded)
         config = activate_config(loaded)
     except ConfigError as exc:
         print(f"PDB2Net run configuration failed: {exc}", file=sys.stderr)
         return 1
 
+    web_summary = Path(args.web_output_dir) / "summary.json" if args.web_output_dir else None
+    existing_summary = web_summary is not None and os.path.lexists(web_summary)
     try:
         if config.get("open_in_cytoscape", True):
             from .cytoscape import ensure_cytoscape_running
@@ -227,8 +159,8 @@ def run_command(args: argparse.Namespace) -> int:
         return 130
     except Exception as exc:
         print(f"PDB2Net run failed: {exc}", file=sys.stderr)
-        if args.web_output_dir:
-            print(f"Web output summary: {Path(args.web_output_dir) / 'summary.json'}", file=sys.stderr)
+        if web_summary and not existing_summary and os.path.isfile(web_summary):
+            print(f"Web output summary: {web_summary}", file=sys.stderr)
         return 1
 
     print(f"PDB2Net run complete: {output_paths.run_output_path}")
@@ -246,8 +178,8 @@ def run_command(args: argparse.Namespace) -> int:
         if entry.get("code") == "CHAIN_WITHOUT_CONTACT_ATOMS":
             print(f"{entry['code']}: {entry['message']}", file=sys.stderr)
     print(f"Run summary: {output_paths.summary_file}")
-    if args.web_output_dir:
-        print(f"Web output summary: {Path(args.web_output_dir) / 'summary.json'}")
+    if web_summary:
+        print(f"Web output summary: {web_summary}")
     return 0
 
 

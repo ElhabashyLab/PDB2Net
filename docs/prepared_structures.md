@@ -14,11 +14,12 @@ database are required. A callback failure aborts preparation; the caller must
 discard incomplete outputs and enforce its streaming byte/row limits.
 
 Embedded annotation extraction distinguishes structural chain-mapping tables
-from SIFTS segment tables. Polymer-scheme and atom-site mappings read only their
-two chain-ID columns, with a separate ceiling of 20 million rows per mapping
-table. Genuine SIFTS segment categories retain their 200,000-row ceiling.
-Large polymer tables therefore do not consume the annotation-segment budget.
-Scheme precedence, ambiguous mappings and atom-site fallback are unchanged.
+from SIFTS segment tables. Structural mappings read the chain and entity
+columns with a separate ceiling of 20 million rows per table. SIFTS segment
+categories retain their 200,000-row ceiling. An absent mapping can be supplied
+by the atom table. Conflicting chain or entity evidence excludes the segment.
+Stored segments are checked for required fields and consistency. The facts
+do not include an independent copy of the original structural mapping tables.
 
 The fixed profile covers the original coordinates and deposited assemblies
 of the automatic model (unique declared NMR representative or first model), 5 Å polymer-heavy-atom
@@ -29,17 +30,38 @@ The change from `first` to `auto` changes the geometry fingerprint. Rebuild
 facts and contacts together. Explicit `first` can only match the automatic
 profile when that position is 1. Use raw inputs for other model choices.
 
-The current contact policy is `pdb2net-distance-classification-v3` (exact decimal
-decisions at numerical cutoff boundaries), and the sequence/type policy is
-`polymer-residues-v2` (preserved SEC/PYL sequence identities). Facts produced with
-the earlier policies are incompatible and must not be relabelled as current.
+Parser policy v9 records `CHAIN_WITHOUT_CONTACT_ATOMS` for supported chains
+containing only hydrogen or deuterium. These warnings form part of the stored
+facts. As in v8, Core reads mmCIF field names case-insensitively and checks
+current PDB identifiers and embedded mapping evidence before storage.
+It retains the v7 checks for [valid Cartesian coordinates](contact-semantics-decision.md#coordinate-validity)
+for all contact-eligible positions. Preparation reports
+`INVALID_ATOM_COORDINATES` before emitting contact rows. Earlier readers could
+interpret a blank PDB coordinate as zero. Regenerate facts and contacts
+from the original structures even if the contact policy itself matches.
+
+The current contact policy is `pdb2net-distance-classification-v5`. It keeps
+the inclusive assembly cutoffs introduced in v4 and uses the
+[chemical mmCIF atom name](contact-semantics-decision.md#c-alpha-selection)
+to count C-alpha pairs. Version 4 could miss or add pairs when the author's
+atom names differed. These counts are stored even before network filtering.
+Missing chemical names with an available author name produce one
+`MMCIF_ATOM_LABEL_FALLBACK` warning per file. Prepared analysis carries it
+into the run report under the [usual summary limits](server_backend_usage.md).
+The sequence/type policy `polymer-residues-v3` and length policy
+`polymer-length-v5` use [observed polymer positions](contact-semantics-decision.md#observed-polymer-positions).
+They retain SEC/PYL, record different normalized identities at one position
+as one `X` and count that position once. Earlier facts can contain duplicate
+positions or a different query order. They are incompatible and must not be
+relabelled as current.
 Adapters need a new matching store generation built from source structures before
 using the new Core with prepared inputs. Existing readers may finish with their
 old Core and store; preserve that pair until the replacement is validated.
 
-Processing large symmetry copies on demand preserves the geometry fingerprint,
-serialized facts and contact order. Preparation extracts sequences and lengths
-before releasing residue records. Each copy contributes its own contacts.
+Ordinary and on-demand placements use the same geometry fingerprint and
+contact order. Preparation extracts sequences and lengths from the selected
+source residues before releasing them. Each copy contributes its own contacts,
+including when an identical rigid motion permits reusing a measurement.
 A bounded search cache limits memory during measurement. The contact stream
 can still be large, so adapters must check their own storage and export limits.
 
@@ -69,8 +91,15 @@ residue_b_number, insertion_b, residue_b_label, atom_b,
 minimum_distance
 ```
 
-Residue numbers are strings. Distances are unrounded; one minimum witness is
-retained per logical site pair. Rows follow candidate-pair order, then B-site
+Residue numbers are strings. Stored labels still concatenate number, insertion
+and `:` followed by the name. Use the separate number and insertion fields to
+distinguish residue 12 from residue 1 with insertion 2. Both can have the
+stored label `12:U`. The [CSV exporter](../README.md#reading-csv-files)
+renders them as `12:U` and `1[2]:U` without changing the saved rows or
+requiring new geometry.
+
+Each logical site pair retains one minimum witness with its unrounded
+distance. Rows follow candidate-pair order, then B-site
 and A-site lexical order. `validate_contacts` checks strict ordering, endpoint
 identity, finite in-range distances and agreement with every candidate count
 without accumulating all contacts. Iterators must be consumed completely.
@@ -103,9 +132,16 @@ Runtime prepared analysis reads only what the caller supplies.
 mmCIF uses the entity's gene source, natural source and synthetic-source
 TaxID fields linked by `_entity_poly.pdbx_strand_id`. Legacy PDB joins
 `COMPND.CHAIN` and `SOURCE.ORGANISM_TAXID` through `MOL_ID`, respecting
-continuations and synthetic flags. Expression hosts are excluded. Only an
-unambiguous source is retained. The [selection rules](runtime-reference-decisions.md)
-explain how the separate taxonomy snapshot is applied.
+continuations. `SYNTHETIC: YES` describes how a molecule was made. It allows
+an explicit, unambiguous sequence origin, just like the mmCIF synthetic-source
+field. Expression hosts are excluded. Missing or conflicting origins provide
+no lineage evidence. The [selection rules](runtime-reference-decisions.md)
+also exclude synthetic-construct TaxIDs from lineage decisions.
+
+Earlier PDB-derived records can lack an explicit origin when the source
+also declared synthetic production. Refresh those records offline from the
+verified source bytes before reusing them for annotation. The version-1
+record alone cannot recover a missing TaxID. Geometry and contacts are unchanged.
 
 ## Analysis
 
@@ -118,7 +154,7 @@ reference generation, just as for the ordinary CLI. It validates facts before
 materializing mutable annotation records; supplied facts are not modified.
 
 The function applies embedded/external SIFTS and FASTA annotation followed by
-eligible BLAST/optional DIAMOND fallback. The shared contact selector then
+BLASTP against Swiss-Prot for eligible chains. The shared contact selector then
 applies current molecule types and minimum counts. It uses the ordinary CX2,
 CSV, output-limit and diagnostic writers. Different model policies or radii
 are rejected because the stored measurements cannot answer them exactly.
@@ -172,12 +208,20 @@ publication are separate acceptance scopes.
 
 ## Mixed uploaded and prepared inputs
 
+When providing `output_paths` to `analyze_prepared`, pass fresh paths from
+`create_run_output_paths` with empty artifact directories and no reports.
+Previous results or overlapping internal and web output roots cause an
+error before publication. Omit the argument to reserve a new run automatically.
+
 `analyze_mixed(input_directory, structures, config, contact_sources=None,
 provenance=None, *, upload_sources=None, native_sources=None, web_output_dir=None)` runs the ordinary
 bounded raw-file pipeline with supplied prepared facts. `upload_sources` maps
 canonical PDB IDs to selected files in the input directory; other prepared facts
 represent explicit additional inputs. All inputs enter one final network export
 and share the detailed-output budget. The combined input count is bounded.
+Uploads consume the contact CSV budget in input order, including exact
+matches to reusable facts. Explicit prepared IDs follow in their supplied
+order. A match cannot move ahead of or behind another upload.
 
 If supplied, `provenance` must match all prepared candidates before upload
 reuse is decided. Omit it or pass `None` when supplying no prepared structures.

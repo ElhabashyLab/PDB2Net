@@ -78,9 +78,9 @@ def assembly_pdb():
     for operation, y in [(1, 0.), (2, 3.)]:
         for row in range(3):
             matrix = [float(i == row) for i in range(3)]
-            lines.append(f"REMARK 350   BIOMT{row+1} {operation:3d}  "
-                         + " ".join(f"{v:9.6f}" for v in matrix)
-                         + f"     {y if row == 1 else 0.:10.5f}\n")
+            lines.append(f"REMARK 350   BIOMT{row+1} {operation:3d}"
+                         + "".join(f"{v:10.6f}" for v in matrix)
+                         + f"{y if row == 1 else 0.:15.5f}\n")
     for i in range(10):
         lines.append(f"ATOM  {i+1:5d}  CA  ALA A{i+1:4d}    "
                      f"{i*30.:8.3f}{0.:8.3f}{0.:8.3f}  1.00 20.00           C  \n")
@@ -90,6 +90,8 @@ def assembly_pdb():
 def main():
     cfg = json.loads((Path(__file__).resolve().parents[2] / "pdb2net/configs/config.base.json").read_text())
     cfg["open_in_cytoscape"] = False
+    # Show the supplied chain alone, even though assembly 1 describes a dimer.
+    cfg["structure_assembly_policy"] = "asymmetric_unit"
     config_loader.activate_config(cfg)
     observations = {}
     with tempfile.TemporaryDirectory(prefix="pdb2net-q02-examples-") as temporary:
@@ -155,7 +157,10 @@ def main():
             parsed = file_parser.parse_structure_input(str(source))
             st = parsed["structure"]
             assert len(st.assemblies) == 1
-            assert len(st.assemblies[0].generators[0].operators) == 2
+            operators = st.assemblies[0].generators[0].operators
+            for operation, y in zip(operators, (0., 3.), strict=True):
+                assert operation.transform.mat.tolist() == [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+                assert operation.transform.vec.tolist() == [0, y, 0]
             result = pipeline.process_single_file(str(source))
             assert len(result["atom_data"]) == 1
             result["atom_data"][0]["molecule_type"] = "Protein"

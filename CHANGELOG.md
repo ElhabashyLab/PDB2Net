@@ -7,6 +7,13 @@ as current compatibility requirements.
 
 ## v0.2.0-rc6 - Unreleased
 
+- Resolve exact Swiss-Prot top-rank ties only with unambiguous native
+  lineage evidence. Policy 6 isolates earlier search cache entries.
+  Existing geometry can be reused for fresh annotation.
+- Remove the optional DIAMOND/UniRef90 fallback, its command-line flags,
+  configuration, capability and report sections. Remove those options from
+  existing configurations. BLASTP against Swiss-Prot is the only sequence
+  search. Removing the fallback leaves the structure profile unchanged.
 - Replace the standalone precompute/store commands with a documented prepared-
   structure Python API. External adapters own persistence and offline updates.
 - Preserve unfiltered geometry and streamed atom contacts while performing
@@ -21,6 +28,9 @@ as current compatibility requirements.
 - Support network CSV and GraphML alongside CX2. For web runs requesting
   networks, report optional atom-contact tables omitted due to row or byte
   limits and keep other complete outputs.
+- Distinguish residue `12:U` from `1[2]:U` in the existing contact columns.
+  Network and contact CSVs now share [reversible text escaping](README.md#reading-csv-files).
+  Re-export older ambiguous tables using existing prepared contacts or raw inputs.
 - Add validated path-free prepared-input provenance and retain independent
   scientific expectations in raw/prepared and installed-package regressions.
 - Support mixed raw/prepared analysis with one output budget; provenance describes

@@ -103,6 +103,7 @@ def create_protein_network(
                 "file_label": file_label,
                 "embedded_annotations": chain.get("embedded_annotations", {}),
                 "embedded_annotation_source": chain.get("embedded_annotation_source"),
+                "sifts_projection_note": chain.get("sifts_projection_note"),
             }
             up = chain.get("uniprot_id")
             if up:
@@ -164,6 +165,10 @@ def create_protein_network(
             if source_files:
                 lines.append(f"Source files: {', '.join(source_files)}")
 
+        for uid in source_uids:
+            if note := chain_info[uid]["sifts_projection_note"]:
+                lines.append(note)
+                break
         lines.extend(annotation_metadata.get("tooltip_lines", []))
 
         return "\n".join(lines)

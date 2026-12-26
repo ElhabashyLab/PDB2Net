@@ -16,7 +16,9 @@ import math
 import os
 import platform
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, Tuple
+
+from .graph_limits import normalize_combined_graph_limits
 
 if TYPE_CHECKING:
     config: Dict[str, Any]
@@ -30,6 +32,19 @@ SERVER_ENVIRONMENT = {
     "PDB2NET_BLASTP": "blastp_executable",
     "PDB2NET_BLAST_CACHE_PATH": "blast_cache_path",
 }
+
+RESOURCE_LIMIT_FIELDS = (
+    "max_input_files",
+    "max_total_input_bytes",
+    "max_single_input_bytes",
+    "max_processing_batch_bytes",
+    "max_total_input_expanded_bytes",
+    "max_single_input_expanded_bytes",
+    "max_detailed_interaction_rows",
+    "max_detailed_interaction_bytes",
+    "min_output_free_bytes",
+)
+
 
 class ConfigError(ValueError):
     """Raised when a requested configuration cannot be loaded or normalized."""
@@ -66,8 +81,8 @@ def _log(msg: str) -> None:
         print(f"[config] {msg}")
 
 
-def _read_json(p: Path, strict: bool = False) -> Dict[str, Any]:
-    """Read one JSON object, failing clearly for an explicitly requested file."""
+def _read_json(p: Path, required: bool = False) -> Dict[str, Any]:
+    """Only a genuinely absent optional layer may be skipped."""
     try:
         with p.open("r", encoding="utf-8") as f:
             value = json.load(f)
@@ -75,24 +90,14 @@ def _read_json(p: Path, strict: bool = False) -> Dict[str, Any]:
             raise ConfigError(f"Configuration file must contain a JSON object: {p}")
         return value
     except FileNotFoundError as exc:
-        if strict:
+        if required or p.is_symlink():
             raise ConfigError(f"Configuration file does not exist: {p}") from exc
-        if _verbose_enabled():
-            _log(f"Info: {p} nicht gefunden.")
-        return {}
-    except json.JSONDecodeError as e:
-        msg = f"Fehler in {p}: Ungültiges JSON ({e})."
-        if strict:
-            raise ConfigError(msg) from e
-        _log("Warn: " + msg)
+        _log(f"Info: {p} nicht gefunden.")
         return {}
     except ConfigError:
         raise
-    except Exception as e:
-        if strict:
-            raise ConfigError(f"Konnte {p} nicht lesen: {e}") from e
-        _log(f"Warn: Konnte {p} nicht lesen: {e}")
-        return {}
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ConfigError(f"Cannot read JSON configuration {p}: {exc}") from exc
 
 
 def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
@@ -131,6 +136,53 @@ def _worker_from_env(value: str) -> int | str:
     return parsed
 
 
+def normalize_resource_limits(raw: Mapping[str, Any]) -> dict[str, int | None]:
+    """Only null or an omitted cap means unlimited."""
+    if not isinstance(raw, Mapping):
+        raise ConfigError("resource_limits must be a JSON object.")
+    limits = {}
+    for key in RESOURCE_LIMIT_FIELDS:
+        value = raw.get(key)
+        if value is not None and (type(value) is not int or value < 1):
+            raise ConfigError(f"resource_limits.{key} must be a positive integer or null.")
+        limits[key] = value
+    return limits
+
+
+def validate_runtime_options(cfg: Mapping[str, Any]) -> None:
+    """Check effective runtime values from files, environment or a direct API call."""
+    validate_sequence_search_timeout(cfg.get("sequence_search_timeout_seconds"))
+    live = cfg.get("open_in_cytoscape")
+    if live is not None and not isinstance(live, bool):
+        raise ConfigError("open_in_cytoscape must be true or false.")
+    keep = cfg.get("keep_last_n_networks")
+    if keep is not None and (type(keep) is not int or keep < 1):
+        raise ConfigError("keep_last_n_networks must be null or a positive integer.")
+
+    workers = cfg.get("workers", {})
+    if not isinstance(workers, Mapping):
+        raise ConfigError("workers must be a JSON object.")
+    for key in ("parsing", "blast_threads"):
+        value = workers.get(key, "auto")
+        if value != "auto" and (type(value) is not int or value < 1):
+            raise ConfigError(f"workers.{key} must be 'auto' or a positive integer.")
+
+    blast = cfg.get("blast", {})
+    if not isinstance(blast, dict):
+        raise ConfigError("blast must be a JSON object.")
+    if "use_blastp_short" in blast and not isinstance(blast["use_blastp_short"], bool):
+        raise ConfigError("blast.use_blastp_short must be true or false.")
+    for key in ("max_target_seqs_default", "max_target_seqs_short", "batch_max_sequences", "batch_max_fasta_bytes"):
+        if key in blast and (type(blast[key]) is not int or blast[key] < 1):
+            raise ConfigError(f"blast.{key} must be a positive integer.")
+    for key in ("short_query_length", "very_short_query_length", "max_hsps"):
+        if key in blast and (type(blast[key]) is not int or blast[key] < 0):
+            raise ConfigError(f"blast.{key} must be a non-negative integer.")
+    fraction = blast.get("max_x_fraction", 0.2)
+    if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
+        raise ConfigError("blast.max_x_fraction must be a number from 0 to 1.")
+
+
 def _normalize_path(value: Any) -> Any:
     if isinstance(value, str):
         # Expand ~ and $VARS; no OS-specific path conversion required
@@ -166,20 +218,8 @@ def _apply_env_overrides(cfg: Dict[str, Any]) -> None:
             for name, config_path in SERVER_ENVIRONMENT.items()
         },
         "PDB2NET_CYTO_PATH": ("cytoscape_path", str),
-        "PDB2NET_DIAMOND": ("diamond.executable", str),
-        "PDB2NET_DIAMOND_UNIREF90_DB": ("diamond.uniref90_db_path", str),
-        "PDB2NET_DIAMOND_TEMP_DIR": ("diamond.temp_dir", str),
-        "PDB2NET_DIAMOND_THREADS": ("diamond.threads", int),
-        "PDB2NET_DIAMOND_BLOCK_SIZE": ("diamond.block_size", float),
-        "PDB2NET_DIAMOND_INDEX_CHUNKS": ("diamond.index_chunks", int),
-        "PDB2NET_DIAMOND_MAX_TARGET_SEQS": ("diamond.max_target_seqs", int),
-        "PDB2NET_DIAMOND_BATCH_MAX_SEQUENCES": ("diamond.batch_max_sequences", int),
-        "PDB2NET_DIAMOND_BATCH_MAX_FASTA_BYTES": ("diamond.batch_max_fasta_bytes", int),
-        "PDB2NET_DIAMOND_ITERATE": ("diamond.iterate", _bool_from_env),
-        "PDB2NET_DIAMOND_SENSITIVITY": ("diamond.sensitivity", str),
         "PDB2NET_OPEN_IN_CYTOSCAPE": ("open_in_cytoscape", _bool_from_env),
         "PDB2NET_EXPORT_DETAILED_INTERACTIONS": ("export_detailed_interactions", _bool_from_env),
-        "PDB2NET_DIAMOND_ENABLED": ("diamond.enabled", _bool_from_env),
         "PDB2NET_STRUCTURE_ASSEMBLY_POLICY": ("structure_assembly_policy", str),
         "PDB2NET_STRUCTURE_MODEL_POLICY": ("structure_model_policy", str),
         "PDB2NET_REFERENCE_MANIFEST_ID": ("reference_manifest_id", str),
@@ -292,15 +332,8 @@ def _postprocess(cfg: Dict[str, Any], os_key: str) -> None:
         "taxonomy_path",
         "blast_cache_path",
         "blastp_executable",
-        "diamond.uniref90_db_path",
-        "diamond.executable",
-        "diamond.temp_dir",
     ]:
-        if "." in key:
-            first, second = key.split(".", 1)
-            if isinstance(cfg.get(first), dict) and cfg[first].get(second):
-                cfg[first][second] = _normalize_path(cfg[first][second])
-        elif key in cfg and cfg[key]:
+        if cfg.get(key):
             cfg[key] = _normalize_path(cfg[key])
 
     _section(cfg, "networks")
@@ -310,12 +343,6 @@ def _postprocess(cfg: Dict[str, Any], os_key: str) -> None:
     if "open_in_cytoscape" not in cfg or cfg["open_in_cytoscape"] is None:
         if _is_headless_linux() or _is_container():
             cfg["open_in_cytoscape"] = False
-
-    elif not isinstance(cfg["open_in_cytoscape"], bool):
-        raise ConfigError("open_in_cytoscape must be true or false.")
-    keep = cfg.get("keep_last_n_networks")
-    if keep is not None and (type(keep) is not int or keep < 1):
-        raise ConfigError("keep_last_n_networks must be null or a positive integer.")
 
     # BLAST fallback: Windows path vs. plain 'blastp' on Unix
     if not cfg.get("blastp_executable"):
@@ -330,26 +357,18 @@ def _postprocess(cfg: Dict[str, Any], os_key: str) -> None:
     workers.setdefault("parsing", "auto")
     workers.setdefault("blast_threads", "auto")
     resource_limits = _section(cfg, "resource_limits")
-    resource_limits.setdefault("max_input_files", None)
-    resource_limits.setdefault("max_total_input_bytes", None)
-    resource_limits.setdefault("max_single_input_bytes", None)
-    resource_limits.setdefault("max_processing_batch_bytes", None)
-    resource_limits.setdefault("max_total_input_expanded_bytes", None)
-    resource_limits.setdefault("max_single_input_expanded_bytes", None)
-    resource_limits.setdefault("max_detailed_interaction_rows", None)
-    resource_limits.setdefault("max_detailed_interaction_bytes", None)
-    resource_limits.setdefault("min_output_free_bytes", None)
+    resource_limits.update(normalize_resource_limits(resource_limits))
     annotations = _section(cfg, "network_annotations")
     annotations.setdefault("use_embedded_sifts", True)
     annotations.setdefault("tooltip_fields", ["uniprot"])
     annotations.setdefault("max_tooltip_segments_per_database", 20)
     combined_limits = _section(cfg, "combined_graph_limits")
-    combined_limits.setdefault("max_nodes", None)
-    combined_limits.setdefault("max_edges", None)
+    try:
+        combined_limits.update(normalize_combined_graph_limits(combined_limits))
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     cfg.setdefault("reference_manifest_id", "")
-    cfg["sequence_search_timeout_seconds"] = validate_sequence_search_timeout(
-        cfg.get("sequence_search_timeout_seconds")
-    )
+    cfg.setdefault("sequence_search_timeout_seconds", None)
     cfg.setdefault("layout_mode", "python_fast")
     layout_mode = str(cfg["layout_mode"]).strip().lower()
     if layout_mode != "python_fast":
@@ -357,22 +376,6 @@ def _postprocess(cfg: Dict[str, Any], os_key: str) -> None:
     cfg["layout_mode"] = layout_mode
     cfg.setdefault("structure_model_policy", "auto")
     cfg.setdefault("structure_assembly_policy", "auto")
-    diamond = _section(cfg, "diamond")
-    diamond.setdefault("enabled", False)
-    if not isinstance(diamond["enabled"], bool):
-        raise ConfigError("diamond.enabled must be true or false.")
-    diamond.setdefault("executable", "diamond")
-    diamond.setdefault("uniref90_db_path", "")
-    diamond.setdefault("temp_dir", "")
-    diamond.setdefault("threads", 6)
-    diamond.setdefault("iterate", True)
-    diamond.setdefault("sensitivity", "sensitive")
-    diamond.setdefault("block_size", 1.0)
-    diamond.setdefault("index_chunks", 4)
-    diamond.setdefault("max_target_seqs", 50)
-    diamond.setdefault("batch_max_sequences", 5000)
-    diamond.setdefault("batch_max_fasta_bytes", 50 * 1024 * 1024)
-    diamond.setdefault("assign_uniprot_id", "never")
     interaction_filters = _section(cfg, "interaction_filters")
     interaction_filters.setdefault("protein_protein_min_ca_neighbors", 10)
     interaction_filters.setdefault("protein_protein_min_all_atom_contacts", 1)
@@ -380,8 +383,8 @@ def _postprocess(cfg: Dict[str, Any], os_key: str) -> None:
     interaction_filters.setdefault("nucleic_acid_min_all_atom_contacts", 1)
 
 
-def load_config(*, explicit_file: str | os.PathLike[str] | None = None) -> Dict[str, Any]:
-    """Load configuration in layers: base → OS-specific → local → explicit file → environment variables."""
+def _load_config_layers(*, explicit_file: str | os.PathLike[str] | None = None) -> Dict[str, Any]:
+    """Merge files and environment before any final command-line choices."""
     root = Path(__file__).resolve().parent
     os_key = {"Windows": "windows", "Linux": "linux", "Darwin": "darwin"}.get(
         platform.system(), platform.system().lower()
@@ -400,7 +403,7 @@ def load_config(*, explicit_file: str | os.PathLike[str] | None = None) -> Dict[
 
     # Legacy fallback (backward compatibility) if nothing in configs/ applies
     legacy = root / "config.json"
-    if legacy.exists():
+    if legacy.exists() and not any(path.exists() for path, _ in candidates):
         candidates.append((legacy, False))
 
     # Explicit file override via ENV
@@ -411,8 +414,8 @@ def load_config(*, explicit_file: str | os.PathLike[str] | None = None) -> Dict[
     # Merge in order
     cfg: Dict[str, Any] = {}
     explicit_networks = set()
-    for path, strict in candidates:
-        part = _read_json(path, strict=strict)
+    for path, required in candidates:
+        part = _read_json(path, required=required)
         if path != candidates[0][0] and isinstance(part.get("networks"), dict):
             explicit_networks.update(part["networks"])
         _deep_merge(cfg, part)
@@ -433,6 +436,13 @@ def load_config(*, explicit_file: str | os.PathLike[str] | None = None) -> Dict[
             safe["cytoscape_path"] = "<set>"
         _log("Aktive Schlüssel: " + ", ".join(sorted(safe.keys())))
 
+    return cfg
+
+
+def load_config(*, explicit_file: str | os.PathLike[str] | None = None) -> Dict[str, Any]:
+    """Load and validate base, OS-specific, local, explicit and environment settings in order."""
+    cfg = _load_config_layers(explicit_file=explicit_file)
+    validate_runtime_options(cfg)
     return cfg
 
 

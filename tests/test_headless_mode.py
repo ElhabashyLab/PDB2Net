@@ -1,5 +1,8 @@
 from pathlib import Path
 import json
+import os
+import subprocess
+import sys
 
 import pandas as pd
 import pytest
@@ -77,6 +80,19 @@ def test_identity_zero_is_exported_but_zero_contact_is_not(monkeypatch, tmp_path
     labels = {n["id"]: n["v"]["name"] for n in aspects["nodes"]}
     assert {(labels[e["s"]], labels[e["t"]], e["v"]["interaction"], e["v"]["all_atoms_count"])
             for e in aspects["edges"]} == {("A", "B", "Protein-Protein", 12), ("A", "C", "identity", 0)}
+    style = aspects["visualProperties"][0]
+    assert style["default"]["node"]["NODE_BORDER_OPACITY"] == 110 / 255
+    assert "NODE_BORDER_TRANSPARENCY" not in style["default"]["node"]
+    assert "NODE_BORDER_TRANSPARENCY" not in style["nodeMapping"]
+    assert style["nodeMapping"]["NODE_BORDER_OPACITY"] == {
+        "type": "DISCRETE",
+        "definition": {
+            "attribute": "linked_identity_border_transparency",
+            "type": "integer",
+            "map": [{"v": 110, "vp": 110 / 255}, {"v": 245, "vp": 245 / 255}],
+        },
+    }
+    assert [n["v"]["linked_identity_border_transparency"] for n in aspects["nodes"]] == [245, 110, 245]
     if live_fallback:
         assert len(live_edges) == 1 and len(live_edges[0]) == 2
 
@@ -94,6 +110,27 @@ def test_identity_zero_preserves_original_python_fast_layout():
     # input; the former algorithm did not distinguish identity by edge type.
     expected = layout_engine.calculate_python_fast_layout(nodes, old, "Combined_Network_layout")
     assert layout_engine.calculate_python_fast_layout(nodes, new, "Combined_Network_layout") == expected
+
+
+def test_combined_layout_is_stable_across_hash_seeds():
+    # A small component can be iterated in set order by a NetworkX subgraph view.
+    script = """
+import json
+import pandas as pd
+from pdb2net.layout_engine import calculate_python_fast_layout
+nodes = pd.DataFrame({"id": ["P12340", "P12341", "P12342", "P12343", "P12344"]})
+edges = pd.DataFrame({"source": ["P12340", "P12341", "P12343"],
+                      "target": ["P12341", "P12342", "P12344"]})
+print(json.dumps(calculate_python_fast_layout(nodes, edges, "Combined_Protein_Network_test")))
+"""
+    layouts = [
+        json.loads(subprocess.check_output(
+            [sys.executable, "-c", script], env={**os.environ, "PYTHONHASHSEED": seed},
+            text=True, timeout=30,
+        ))
+        for seed in ("1", "2")
+    ]
+    assert layouts[0] == layouts[1]
 
 
 def test_headless_export_does_not_import_or_require_live_cytoscape(monkeypatch, tmp_path: Path) -> None:

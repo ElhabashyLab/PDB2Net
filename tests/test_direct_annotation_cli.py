@@ -65,7 +65,6 @@ def test_af_filename_cannot_override_real_content_annotation(
         "reference_manifest_id": "direct-annotation-cli-fixture",
         "open_in_cytoscape": False,
         "workers": {"parsing": 1, "blast_threads": 1},
-        "diamond": {"enabled": False},
         "networks": {
             "chain_per_pdb": True, "protein_per_pdb": False,
             "combined_chain_network": False, "combined_protein_network": False,

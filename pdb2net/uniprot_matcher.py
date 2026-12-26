@@ -28,11 +28,13 @@ Key behaviors
     - e-value
 - Full observed matches compete before quality filtering, with a native lineage veto.
 - Without a full match, require 95% observed identity and no known conflict.
-- Baseline ranking within those rules:
+- Exact top ranks across different accessions require one compatible native
+  lineage and known incompatible lineages for every other tied candidate.
+- For a unique top rank:
     - Dynamic bitscore margin based on best hit strength (floor/cap)
     - Small relaxations when best is reviewed (sp) or clearly better in qcov/pident
-    - Escape hatch: accept "perfect ties" for qlen >= 80 when every contender is near-perfect
-      (high identity + high coverage), choosing from a complete deterministic ranking.
+    - Accept a narrow lead for qlen >= 80 when every contender is near-perfect
+      (high identity + high coverage).
 
 Debugging
 ---------
@@ -45,6 +47,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -55,7 +58,7 @@ import sqlite3
 from datetime import UTC, datetime
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from Bio.Data import IUPACData
@@ -70,6 +73,7 @@ from .residue_types import (
     POLYMER_MOLECULE_TYPES,
     RNA_RESIDUES,
     normalize_residue_name,
+    observed_positions,
 )
 
 def _blast_config() -> Dict[str, Any]:
@@ -206,7 +210,6 @@ _CACHE_CONFIG_REVISION = -1
 def _search_policy_payload() -> Dict[str, Any]:
     """Return result-relevant search settings used to namespace cache rows."""
     blast_cfg = _blast_config()
-    diamond_cfg = _diamond_config()
     return {
         "swissprot": {
             "max_target_seqs_default": int(blast_cfg.get("max_target_seqs_default", 50)),
@@ -222,7 +225,7 @@ def _search_policy_payload() -> Dict[str, Any]:
                 "long": _blast_search_parameters(200)[:4],
             },
             "selection_policy": {
-                "version": 5,
+                "version": 6,
                 "id": "lineage_resolve",
                 "observed_identity_min": 0.95,
                 "observed_identity_denominator": "qend-qstart+1",
@@ -235,38 +238,24 @@ def _search_policy_payload() -> Dict[str, Any]:
                 "canonical_accession_validation": "uniprotkb-fullmatch-v1",
             },
         },
-        "diamond": {
-            "enabled": diamond_uniref90_enabled(),
-            "sensitivity": str(diamond_cfg.get("sensitivity") or "sensitive").strip().lower(),
-            "iterate": bool(diamond_cfg.get("iterate", True)),
-            # DIAMOND documents a small sensitivity effect from block size,
-            # so it belongs to the result policy rather than the chunk policy.
-            "block_size": _positive_float_config(diamond_cfg.get("block_size"), 1.0),
-            "max_target_seqs": _positive_int_config(diamond_cfg.get("max_target_seqs"), 50),
-            "assign_uniprot_id": str(diamond_cfg.get("assign_uniprot_id") or "never").strip().lower(),
-            "thresholds": {
-                "short": _diamond_thresholds(20),
-                "medium": _diamond_thresholds(100),
-                "long": _diamond_thresholds(200),
-            },
-            "selection_policy": {
-                "version": 2 if diamond_uniref90_enabled() else 1,
-                "dynamic_margin_fraction": 0.05,
-                "dynamic_margin_floor": 4.0,
-                "dynamic_margin_cap": 10.0,
-                "ambiguity_escape_min_pident": 99.0,
-                "ambiguity_escape_min_qcov": 0.95,
-                "high_confidence_min_pident": 95.0,
-                "high_confidence_min_qcov": 0.90,
-                "high_confidence_max_evalue": 1e-20,
-                "canonical_accession_validation": "uniprotkb-fullmatch-v1",
-            },
-        },
     }
 
 
+def _executable_signature(executable: str) -> tuple:
+    """Track the configured command and its target in this reference generation."""
+    path = shutil.which(executable)
+    if path:
+        target = os.path.realpath(path)
+        try:
+            st = os.stat(target)
+            return executable, target, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+        except OSError:
+            pass
+    return executable, None
+
+
 def _db_signature() -> str:
-    """Compute a signature for active databases and result-affecting policies."""
+    """Compute a signature for Swiss-Prot references and result-affecting policies."""
     reference_manifest_id = str(config.get("reference_manifest_id") or "").strip()
 
     fasta_signature: tuple[str, int, int, int] | None = None
@@ -287,11 +276,9 @@ def _db_signature() -> str:
     try:
         with os.scandir(_blast_db_path()) as entries:
             for entry in entries:
-                if not entry.name.startswith("uniprot_db.") or not entry.is_file(
-                    follow_symlinks=False
-                ):
+                if not entry.name.startswith("uniprot_db.") or not entry.is_file():
                     continue
-                st = entry.stat(follow_symlinks=False)
+                st = entry.stat()
                 blast_components.append(
                     (entry.name, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
                 )
@@ -299,6 +286,8 @@ def _db_signature() -> str:
         pass
     taxonomy = configured_taxonomy()
     swissprot_payload = {
+        "alignment_validation": "length-nident-pident-v1",
+        "blastp_executable": _executable_signature(_blast_executable()),
         "taxonomy_sha256": taxonomy.generation if taxonomy else None,
         "blast_db_path": os.path.abspath(_blast_db_path()),
         "components": sorted(blast_components),
@@ -308,19 +297,9 @@ def _db_signature() -> str:
     swissprot_json = json.dumps(swissprot_payload, sort_keys=True, separators=(",", ":"))
     swissprot_sig = hashlib.sha256(swissprot_json.encode("utf-8")).hexdigest()
 
-    diamond_sig = "diamond:off"
-    if diamond_uniref90_enabled():
-        db_path = get_diamond_uniref90_db_path()
-        db_file = db_path if os.path.exists(db_path) else db_path + ".dmnd"
-        try:
-            st = os.stat(db_file)
-            diamond_sig = f"diamond_uniref90:{db_file}:{st.st_size}:{st.st_mtime_ns}"
-        except Exception:
-            diamond_sig = f"diamond_uniref90:{db_path}:missing"
-
     policy_json = json.dumps(_search_policy_payload(), sort_keys=True, separators=(",", ":"))
     policy_sig = hashlib.sha256(policy_json.encode("utf-8")).hexdigest()
-    return f"swissprot:{swissprot_sig}|{diamond_sig}|policy:{policy_sig}"
+    return f"swissprot:{swissprot_sig}|policy:{policy_sig}"
 
 
 def _seq_cache_key(sequence: str) -> str:
@@ -547,39 +526,14 @@ def _error_outcome(message: str) -> _SearchOutcome:
     return _SearchOutcome(status="error", error=message)
 
 
-def _coerce_search_outcome(value: Any) -> _SearchOutcome:
-    """Normalize legacy test hooks returning ``BlastHit | None``."""
-    if isinstance(value, _SearchOutcome):
-        return value
-    if isinstance(value, BlastHit):
-        return _hit_outcome(value)
-    return _no_hit_outcome()
-
-
-def _outcome_hit_or_raise(outcome: _SearchOutcome, backend: str) -> Optional[BlastHit]:
-    if outcome.is_error:
-        raise SequenceSearchError(f"{backend} search failed: {outcome.error}")
-    return outcome.hit
-
-
-def _diamond_config() -> Dict[str, Any]:
-    raw = config.get("diamond", {})
-    return raw if isinstance(raw, dict) else {}
-
-
-def diamond_uniref90_enabled() -> bool:
-    """Return whether the optional DIAMOND/UniRef90 fallback is enabled."""
-    return bool(_diamond_config().get("enabled", False))
-
-
-def get_diamond_executable() -> str:
-    """Return the configured DIAMOND executable name or path."""
-    return str(_diamond_config().get("executable") or "diamond")
-
-
-def get_diamond_uniref90_db_path() -> str:
-    """Return the configured DIAMOND UniRef90 database path/prefix."""
-    return str(_diamond_config().get("uniref90_db_path") or "")
+def _alphafold_accession(stem: str) -> Optional[str]:
+    """Require a complete AlphaFold or fragment name, including any release."""
+    match = re.fullmatch(
+        rf"(AF[-_])?({_UNIPROT_ACCESSION_PATTERN}(?:-[0-9]+)?)([-_]F[1-9][0-9]*)?"
+        r"(?:[-_]MODEL[-_]V[1-9][0-9]{0,8})?",
+        stem, flags=re.IGNORECASE | re.ASCII,
+    )
+    return match[2].upper() if match and (match[1] or match[3]) else None
 
 
 def extract_direct_uniprot_accession(file_path_or_id: str) -> Optional[str]:
@@ -592,21 +546,43 @@ def extract_direct_uniprot_accession(file_path_or_id: str) -> Optional[str]:
     if not file_path_or_id:
         return None
 
-    stem = os.path.splitext(os.path.basename(str(file_path_or_id)))[0].upper()
-    acc = _UNIPROT_ACCESSION_PATTERN
+    name = os.path.basename(str(file_path_or_id))
+    stem = re.sub(r"\.(?:pdb|ent|cif|mmcif)(?:\.gz)?\Z", "", name, flags=re.IGNORECASE | re.ASCII)
+    return _alphafold_accession(stem)
 
-    af_match = re.search(
-        rf"(?:^|[^A-Z0-9])AF[-_](?P<accession>{acc}(?:-\d+)?)(?:[-_](?:F\d+|MODEL|V\d+)|$)",
-        stem,
-    )
-    if af_match:
-        return af_match.group("accession").replace("_", "-")
 
-    fragment_match = re.search(rf"^(?P<accession>{acc}(?:-\d+)?)[-_]F\d+(?:[-_]|$)", stem)
-    if fragment_match:
-        return fragment_match.group("accession").replace("_", "-")
-
-    return None
+def _direct_uniprot_warning(structure, parsed):
+    """Use references only to veto a conflicting or ambiguous direct assignment."""
+    identity = structure["structure_identity"]
+    if identity["source"] == "pdb" or len(structure["atom_data"]) != 1:
+        return None
+    chain = structure["atom_data"][0]
+    source = chain.get("source_chain_id", chain["chain_id"])
+    dbrefs = parsed.get("pdb_uniprot_refs", {}).get(source, set())
+    targets, entries = parsed.get("modelcif_refs", (set(), set()))
+    names = {identity["canonical_id"], *entries}
+    names.update(c["value"] for c in structure["identity_claims"] if c["source"] == "filename")
+    accessions = dbrefs | targets
+    partial = False
+    for name in names:
+        if accession := _alphafold_accession(name):
+            accessions.add(accession)
+        elif re.search(rf"AF[-_]{_UNIPROT_ACCESSION_PATTERN}|^{_UNIPROT_ACCESSION_PATTERN}(?:-[0-9]+)?[-_]F[0-9]",
+                       name, flags=re.IGNORECASE | re.ASCII):
+            partial = True
+    # A parent accession and one isoform are compatible. Distinct explicit
+    # isoforms conflict even when the filename supplies only the parent.
+    parents = {value.partition("-")[0] for value in accessions}
+    isoforms = {value for value in accessions if "-" in value}
+    if not partial and len(parents) <= 1 and len(isoforms) <= 1:
+        return None
+    pdb_conflict = dbrefs and _alphafold_accession(identity["canonical_id"])
+    return {
+        "code": "UNIPROT_FILENAME_DBREF_MISMATCH" if pdb_conflict else "AMBIGUOUS_UNIPROT_IDENTITY",
+        "message": (f"{os.path.basename(structure['file_path'])}: ambiguous or conflicting "
+                    f"{'filename and DBREF' if pdb_conflict else 'UniProt'} hints for chain {chain['chain_id']}. "
+                    "Direct assignment was skipped. Eligible sequences use sequence search."),
+    }
 
 
 def _lookup_direct_uniprot_name(accession: str) -> Optional[str]:
@@ -656,7 +632,7 @@ def _structure_accession_hint(structure: Dict[str, Any]) -> Optional[str]:
         # that decision using a conflicting filename as a second identity.
         if identity.get("source") == "pdb":
             return None
-        return extract_direct_uniprot_accession(str(identity.get("canonical_id") or ""))
+        return _alphafold_accession(str(identity.get("canonical_id") or ""))
     pdb_id = str(structure.get("pdb_id") or "").strip()
     if pdb_id:
         return extract_direct_uniprot_accession(pdb_id)
@@ -725,22 +701,13 @@ def extract_sequence_from_parsed_data(chain_data: Dict[str, Any]) -> str:
     """
     if "residues" not in chain_data and "structure_sequence" in chain_data:
         return chain_data["structure_sequence"]
-    residues = _polymer_residues(chain_data)
-    if not residues:
-        return ""
-
-    seq_chars: List[str] = []
-    for res in residues:
-        rn_raw = str(res.get("residue_name") or res.get("resname") or "").strip()
-        if not rn_raw:
-            continue
-
-        rn = normalize_residue_name(rn_raw)
-
-        # Biopython three_to_one uses capitalized 3-letter codes ("Ala", ...)
-        seq_chars.append(three_to_one.get(rn.capitalize(), "X"))
-
-    return "".join(seq_chars)
+    # A typed position with no residue name still occupies one letter.
+    # Only empty, untyped legacy entries lack a position to represent.
+    return "".join(
+        "X" if name is None else three_to_one.get(name.capitalize(), "X")
+        for name, unit in observed_positions(chain_data.get("residues", ()))
+        if name != "" or unit is not None
+    )
 
 
 def _prepare_blast_sequence(chain_data: Dict[str, Any]) -> Tuple[str, bool]:
@@ -828,6 +795,8 @@ def _select_blastp_swissprot_hit(
     rows: List[str],
     *,
     use_qcovs: bool,
+    source_taxid: int | None = None,
+    taxonomy: Taxonomy | None = None,
     label: str = "",
     debug: bool = False,
 ) -> Optional[BlastHit]:
@@ -924,7 +893,7 @@ def _select_blastp_swissprot_hit(
 
     ranked = sorted(
         best_per_accession.values(),
-        key=lambda hit: (-hit[0], -hit[1], hit[2], -hit[3], -hit[4], hit[5]),
+        key=lambda hit: (-hit[0], -hit[1], hit[2], -hit[3], -hit[4]),
     )
     best = ranked[0]
     best_reviewed, best_bitscore, best_evalue, best_qcov, best_pident, best_acc, best_title = best
@@ -944,7 +913,20 @@ def _select_blastp_swissprot_hit(
 
     ambiguous = bool(ties)
     contenders = [best, *ties]
-    if ambiguous and qlen0 >= 80 and all(
+    # Equal review status, bitscore, E-value, coverage and identity. A lower
+    # rank cannot win. Unknown lineages must remain in the competition.
+    if ties and ties[0][:5] == best[:5]:
+        if taxonomy and taxonomy.lineage(source_taxid):
+            possible = [
+                candidate for candidate in contenders
+                if candidate[:5] == best[:5]
+                and not taxonomy.incompatible(source_taxid, _hit_taxid(candidate[6]))
+            ]
+            if len(possible) == 1 and taxonomy.lineage(_hit_taxid(possible[0][6])):
+                best_acc, best_title = possible[0][5:]
+                _diag_inc("resolved_lineage_tie")
+                ambiguous = False
+    elif ambiguous and qlen0 >= 80 and all(
         candidate[4] >= 99.0 and candidate[3] >= 0.95
         for candidate in contenders
     ):
@@ -996,28 +978,44 @@ def _parse_alignments(sequence: str, rows: list[str], *, use_qcovs: bool) -> lis
     alignments = []
     offset = 8 if use_qcovs else 7
     for row in rows:
-        cols = row.rstrip("\n").split("\t")
-        if len(cols) < offset + 4:
-            raise ValueError("Incomplete BLASTP output (nident required)")
-        start, end, qlen = map(int, cols[4:7])
+        cols = row.rstrip("\r\n").split("\t")
+        if len(cols) != offset + 4 or not cols[0].strip() or not cols[1].strip():
+            raise ValueError("Malformed BLASTP alignment row (nident required)")
+        accession = _extract_dbtag_and_accession(cols[1])[1]
+        if not accession.strip():
+            raise ValueError("Missing BLASTP subject accession")
+        length, start, end, qlen = map(int, cols[3:7])
         nident = int(cols[offset + 3])
         span = end - start + 1
-        if qlen != len(sequence) or not 1 <= start <= end <= qlen or not 0 <= nident <= span:
-            raise ValueError("Inconsistent BLASTP query span or nident")
-        coverage = float(cols[7]) / 100 if use_qcovs else span / qlen
-        rank = (float(cols[offset + 1]), -float(cols[offset]), coverage, float(cols[2]))
+        if (qlen != len(sequence) or not 1 <= start <= end <= qlen
+                or length < span or not 0 <= nident <= span):
+            raise ValueError("Inconsistent BLASTP alignment length, query span or nident")
+        if use_qcovs:
+            # Subject coverage can aggregate several HSPs and round down to a whole percent.
+            qcovs = float(cols[7])
+            if qcovs < 100 * span // qlen:
+                raise ValueError("BLASTP subject coverage below the query span")
+            coverage = qcovs / 100
+        else:
+            coverage = span / qlen
+        pident = float(cols[2])
+        evalue, bitscore = map(float, cols[offset:offset + 2])
+        rank = (bitscore, -evalue, coverage, pident)
         if (not all(math.isfinite(value) for value in rank) or not 0 <= coverage <= 1
-                or not 0 <= rank[3] <= 100 or rank[1] > 0):
+                or not 0 <= pident <= 100 or evalue < 0 or bitscore < 0):
             raise ValueError("Invalid BLASTP score or coverage")
-        alignments.append(_Alignment(row, _extract_dbtag_and_accession(cols[1])[1],
-                                     _hit_taxid(cols[offset + 2]), nident, span, rank))
+        # BLAST+ rounds pident to three decimal places. Its denominator includes
+        # query gaps, unlike the observed identity test during selection.
+        if not math.isclose(pident, 100 * nident / length, rel_tol=0, abs_tol=0.0005000001):
+            raise ValueError("Inconsistent BLASTP pident, length or nident")
+        alignments.append(_Alignment(row, accession, _hit_taxid(cols[offset + 2]), nident, span, rank))
     return alignments
 
 
 def _lineage_resolve(sequence: str, alignments: list[_Alignment], *, source_taxid: int | None,
                      taxonomy: Taxonomy | None, use_qcovs: bool = True,
                      label: str = "", debug: bool = False) -> _SearchOutcome:
-    """Apply the frozen policy independently to one native source context."""
+    """Apply the selection policy independently to one native source context."""
     full = []
     if set(sequence) <= set("ACDEFGHIKLMNPQRSTVWYU"):
         full = [a for a in alignments if a.nident == len(sequence)]
@@ -1029,7 +1027,8 @@ def _lineage_resolve(sequence: str, alignments: list[_Alignment], *, source_taxi
         if len({a.accession for a in candidates}) > 1:
             return _SearchOutcome("no_hit", reason="multiple_full_observed_matches")
     hit = _select_blastp_swissprot_hit(
-        sequence, [a.row for a in candidates], use_qcovs=use_qcovs, label=label, debug=debug,
+        sequence, [a.row for a in candidates], use_qcovs=use_qcovs,
+        source_taxid=source_taxid, taxonomy=taxonomy, label=label, debug=debug,
     )
     if hit is None:
         reason = "original_quality_rejection" if full else "baseline_abstention"
@@ -1102,12 +1101,7 @@ def _run_blastp_swissprot_batch(
             with tempfile.TemporaryDirectory(prefix="pdb2net-blast-") as temp_dir:
                 query_file = os.path.join(temp_dir, "queries.fasta")
                 output_file = os.path.join(temp_dir, "blast_results.tsv")
-                query_ids: Dict[str, Tuple[str, str, str]] = {}
-                with open(query_file, "w", encoding="utf-8") as handle:
-                    for query_index, (key, sequence, label) in enumerate(chunk):
-                        query_id = "query" if len(chunk) == 1 else f"q{query_index:06d}"
-                        query_ids[query_id] = (key, sequence, label)
-                        handle.write(f">{query_id}\n{sequence}\n")
+                query_ids = _write_query_fasta(query_file, chunk)
 
                 db_prefix = os.path.join(_blast_db_path(), "uniprot_db")
                 outfmt_qcovs = "6 qseqid sseqid pident length qstart qend qlen qcovs evalue bitscore stitle nident"
@@ -1136,6 +1130,8 @@ def _run_blastp_swissprot_batch(
                     stderr = (process_result.stderr or "").lower()
                     if any(token in stderr for token in ("qcovs", "outfmt", "unknown", "unrecognized")):
                         use_qcovs = False
+                        # The failed process may have left an empty or partial result.
+                        output_file = os.path.join(temp_dir, "blast_span_results.tsv")
                         process_result = run_process(outfmt_span)
                 if process_result.returncode != 0:
                     _diag_inc("blast_error")
@@ -1193,44 +1189,16 @@ def _run_blastp_swissprot_batch(
     return results
 
 
-def _run_blastp_swissprot_search(query_sequence: str, label: str = "", debug: bool = False) -> Optional[BlastHit]:
+def run_blast_search(query_sequence: str, label: str = "", debug: bool = False) -> Optional[BlastHit]:
     """Run Swiss-Prot BLASTP for one query via the bounded batch path."""
     outcome = _run_blastp_swissprot_batch(
         [("query", query_sequence, label)],
         max_workers=1,
         debug=debug,
     )["query"]
-    return _outcome_hit_or_raise(outcome, "Swiss-Prot BLASTP")
-
-
-def _extract_uniref90_representative(sseqid: str, title: str = "") -> Tuple[str, str]:
-    """Return (matched UniRef90 ID, representative accession) from a DIAMOND subject ID."""
-    matched_id = str(sseqid or "").strip().split()[0]
-    representative = ""
-
-    if matched_id.startswith("UniRef90_"):
-        representative = matched_id[len("UniRef90_"):]
-    else:
-        match = re.search(r"(UniRef90_[A-Za-z0-9_.-]+)", f"{sseqid} {title}")
-        if match:
-            matched_id = match.group(1)
-            representative = matched_id[len("UniRef90_"):]
-
-    if not representative:
-        accession_match = re.search(_UNIPROT_ACCESSION_PATTERN, f"{sseqid} {title}")
-        if accession_match:
-            representative = accession_match.group(0)
-
-    return matched_id or representative, representative
-
-
-def _diamond_thresholds(qlen: int) -> Tuple[float, float, float, float]:
-    """Return e-value, qcov, pident, and bitscore thresholds for DIAMOND fallback."""
-    if qlen < 80:
-        return 1e-6, 0.85, 35.0, 60.0
-    if qlen < 200:
-        return 1e-10, 0.70, 30.0, 70.0
-    return 1e-20, 0.60, 25.0, 80.0
+    if outcome.is_error:
+        raise SequenceSearchError(f"Swiss-Prot BLASTP search failed: {outcome.error}")
+    return outcome.hit
 
 
 def _positive_int_config(raw: Any, default: int) -> int:
@@ -1242,13 +1210,19 @@ def _positive_int_config(raw: Any, default: int) -> int:
     return value if value > 0 else default
 
 
-def _positive_float_config(raw: Any, default: float) -> float:
-    """Return a positive float config value, falling back for invalid input."""
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return default
-    return value if value > 0 else default
+def _fasta_record(sequence: str, index: int | None) -> tuple[str, bytes]:
+    query_id = "query" if index is None else f"q{index:06d}"
+    return query_id, f">{query_id}\n{sequence}\n".encode("utf-8")
+
+
+def _write_query_fasta(path: str, chunk: list[tuple[str, str, str]]) -> dict[str, tuple[str, str, str]]:
+    query_ids = {}
+    with open(path, "wb") as handle:
+        for index, query in enumerate(chunk):
+            query_id, record = _fasta_record(query[1], None if len(chunk) == 1 else index)
+            query_ids[query_id] = query
+            handle.write(record)
+    return query_ids
 
 
 def _chunk_sequence_queries(
@@ -1257,263 +1231,34 @@ def _chunk_sequence_queries(
     max_sequences: int,
     max_fasta_bytes: int,
 ) -> List[List[Tuple[str, str, str]]]:
-    """Split ``(key, sequence, label)`` queries at FASTA count/byte boundaries.
-
-    A single sequence larger than the configured byte limit is kept as its own
-    chunk; silently dropping it would change annotation semantics.
-    """
+    """Split intact queries by count and the bytes written to each FASTA file."""
     chunks: List[List[Tuple[str, str, str]]] = []
     current: List[Tuple[str, str, str]] = []
     current_bytes = 0
 
-    for key, sequence, label in queries:
-        record_bytes = len(f">{key}\n{sequence}\n".encode("utf-8"))
-        exceeds_count = len(current) >= max_sequences
-        exceeds_bytes = bool(current) and current_bytes + record_bytes > max_fasta_bytes
-        if exceeds_count or exceeds_bytes:
+    for query in queries:
+        sequence = query[1]
+        # Budget the first numbered ID too, since adding a second query
+        # changes the first header from >query to >q000000.
+        record_bytes = len(_fasta_record(sequence, len(current))[1])
+        if current and (len(current) >= max_sequences or current_bytes + record_bytes > max_fasta_bytes):
             chunks.append(current)
             current = []
             current_bytes = 0
-        current.append((key, sequence, label))
+            record_bytes = len(_fasta_record(sequence, 0)[1])
+        if record_bytes > max_fasta_bytes:
+            single_bytes = len(_fasta_record(sequence, None)[1])
+            if single_bytes > max_fasta_bytes:
+                raise SequenceSearchError(
+                    f"One FASTA query needs {single_bytes} bytes. "
+                    f"Increase blast.batch_max_fasta_bytes (currently {max_fasta_bytes})."
+                )
+        current.append(query)
         current_bytes += record_bytes
 
     if current:
         chunks.append(current)
     return chunks
-
-
-def _select_diamond_hit(
-    query_sequence: str,
-    rows: List[str],
-    *,
-    label: str = "",
-    debug: bool = False,
-) -> Optional[BlastHit]:
-    """Select one conservative UniRef90 hit from rows for a single query."""
-    qlen0 = len(query_sequence)
-    max_evalue, min_query_coverage, min_pident, min_bitscore = _diamond_thresholds(qlen0)
-    prefix = f"[DIAMONDDBG][{label or _seq_cache_key(query_sequence)[:8]}]"
-    best_per_match: Dict[str, Tuple[float, float, float, float, str, str, str]] = {}
-    seen_any = False
-
-    for line in rows:
-        cols = line.rstrip("\r\n").split("\t", 9)
-        if len(cols) != 10 or not cols[1].strip():
-            raise ValueError("Malformed DIAMOND alignment row.")
-        sseqid = cols[1].strip()
-        pident = float(cols[2])
-        length, qstart, qend, qlen = map(int, cols[3:7])
-        evalue, bitscore = map(float, cols[7:9])
-        title = cols[9]
-        if (qlen != qlen0 or not 1 <= qstart <= qend <= qlen
-                or length < qend - qstart + 1 or not 0 <= pident <= 100
-                or not math.isfinite(evalue) or evalue < 0
-                or not math.isfinite(bitscore) or bitscore < 0):
-            raise ValueError("Invalid DIAMOND alignment values.")
-
-        seen_any = True
-        qcov = (qend - qstart + 1) / qlen
-        if (
-            evalue > max_evalue
-            or qcov < min_query_coverage
-            or pident < min_pident
-            or bitscore < min_bitscore
-        ):
-            continue
-
-        matched_id, representative = _extract_uniref90_representative(sseqid, title)
-        if not matched_id:
-            continue
-
-        cur = (bitscore, -evalue, qcov, pident, matched_id, representative, title)
-        prev = best_per_match.get(matched_id)
-        if prev is None or cur[:4] > prev[:4]:
-            best_per_match[matched_id] = cur
-
-    if not seen_any:
-        _diag_inc("diamond_fail_no_hits")
-        return None
-    if not best_per_match:
-        _diag_inc("diamond_fail_thresholds")
-        return None
-
-    ranked = sorted(best_per_match.values(), reverse=True)
-    best_bitscore, neg_evalue, best_qcov, best_pident, best_id, representative, best_title = ranked[0]
-    best_evalue = -neg_evalue
-
-    dynamic_margin = max(4.0, min(10.0, best_bitscore * 0.05))
-    if len(ranked) > 1 and (best_bitscore - ranked[1][0]) <= dynamic_margin:
-        if not (best_pident >= 99.0 and best_qcov >= 0.95):
-            _diag_inc("diamond_fail_ambiguous_margin")
-            return None
-
-    confidence = "high" if best_pident >= 95.0 and best_qcov >= 0.90 and best_evalue <= 1e-20 else "medium"
-    _diag_inc("diamond_accepted")
-    if debug:
-        print(
-            f"{prefix} HIT: {best_id} qcov={best_qcov:.2f} "
-            f"pid={best_pident:.1f} conf={confidence}"
-        )
-    return BlastHit(
-        accession=representative or best_id,
-        reviewed=False,
-        bitscore=best_bitscore,
-        evalue=best_evalue,
-        qcov=best_qcov,
-        pident=best_pident,
-        title=best_title,
-        source="diamond_uniref90",
-        database="UniRef90",
-        matched_id=best_id,
-        representative_accession=representative,
-        confidence=confidence,
-    )
-
-
-def _run_diamond_uniref90_batch(
-    queries: List[Tuple[str, str, str]],
-    *,
-    debug: bool = False,
-) -> Dict[str, _SearchOutcome]:
-    """Run one DIAMOND Multi-FASTA process per bounded query chunk."""
-    results = {
-        key: _error_outcome("DIAMOND search was not executed")
-        for key, _sequence, _label in queries
-    }
-    if not queries:
-        return results
-    if not diamond_uniref90_enabled():
-        return {key: _no_hit_outcome() for key in results}
-
-    execution = SearchProcesses(validate_sequence_search_timeout(config.get("sequence_search_timeout_seconds")))
-
-    debug = bool(debug or _DEBUG_BLAST)
-    diamond_cfg = _diamond_config()
-    max_sequences = _positive_int_config(diamond_cfg.get("batch_max_sequences"), 5000)
-    max_fasta_bytes = _positive_int_config(diamond_cfg.get("batch_max_fasta_bytes"), 50 * 1024 * 1024)
-    threads = _positive_int_config(diamond_cfg.get("threads"), 6)
-    max_targets = _positive_int_config(diamond_cfg.get("max_target_seqs"), 50)
-    index_chunks = _positive_int_config(diamond_cfg.get("index_chunks"), 4)
-    block_size = _positive_float_config(diamond_cfg.get("block_size"), 1.0)
-
-    executable = get_diamond_executable()
-    db_path = get_diamond_uniref90_db_path()
-    sensitivity = str(diamond_cfg.get("sensitivity") or "sensitive").strip().lower()
-    iterate = bool(diamond_cfg.get("iterate", True))
-    temp_base = str(diamond_cfg.get("temp_dir") or "").strip() or None
-    chunks = _chunk_sequence_queries(
-        queries,
-        max_sequences=max_sequences,
-        max_fasta_bytes=max_fasta_bytes,
-    )
-
-    for chunk_index, chunk in enumerate(chunks, start=1):
-        prefix = f"[DIAMONDDBG][batch {chunk_index}/{len(chunks)}]"
-        try:
-            with tempfile.TemporaryDirectory(prefix="pdb2net-diamond-", dir=temp_base) as temp_dir:
-                query_file = os.path.join(temp_dir, "queries.fasta")
-                output_file = os.path.join(temp_dir, "diamond_results.tsv")
-                query_ids: Dict[str, Tuple[str, str, str]] = {}
-
-                with open(query_file, "w", encoding="utf-8") as handle:
-                    for query_index, (key, sequence, label) in enumerate(chunk):
-                        query_id = "query" if len(chunk) == 1 else f"q{query_index:06d}"
-                        query_ids[query_id] = (key, sequence, label)
-                        handle.write(f">{query_id}\n{sequence}\n")
-
-                # Use the loosest query-length threshold for the process and apply
-                # exact per-query thresholds while parsing its rows below.
-                process_evalue = max(_diamond_thresholds(len(sequence))[0] for _, sequence, _ in chunk)
-                cmd = [
-                    executable,
-                    "blastp",
-                    "--db", db_path,
-                    "--query", query_file,
-                    "--out", output_file,
-                    "--evalue", str(process_evalue),
-                    "--threads", str(threads),
-                    "--block-size", str(block_size),
-                    "--index-chunks", str(index_chunks),
-                    "--max-target-seqs", str(max_targets),
-                    "--tmpdir", temp_dir,
-                    "--outfmt", "6", "qseqid", "sseqid", "pident", "length",
-                    "qstart", "qend", "qlen", "evalue", "bitscore", "stitle",
-                ]
-                if iterate:
-                    cmd.append("--iterate")
-                if sensitivity and sensitivity != "default":
-                    cmd.append(f"--{sensitivity}")
-
-                result = execution.run(cmd, tool="DIAMOND")
-                if result.returncode != 0:
-                    _diag_inc("diamond_error")
-                    error = (result.stderr or "").strip()
-                    for key, _sequence, _label in chunk:
-                        results[key] = _error_outcome(
-                            f"DIAMOND exited with code {result.returncode}: {error[:400]}"
-                        )
-                    if debug:
-                        print(f"{prefix} ERROR returncode={result.returncode} stderr={error[:400]}")
-                    continue
-                if not os.path.exists(output_file):
-                    _diag_inc("diamond_no_output")
-                    for key, _sequence, _label in chunk:
-                        results[key] = _error_outcome("DIAMOND did not create its output file")
-                    continue
-
-                rows_by_query: Dict[str, List[str]] = {query_id: [] for query_id in query_ids}
-                with open(output_file, "r", encoding="utf-8") as handle:
-                    for line in handle:
-                        query_id = line.split("\t", 1)[0]
-                        if query_id not in rows_by_query:
-                            raise ValueError("Unexpected DIAMOND query identifier.")
-                        rows_by_query[query_id].append(line)
-
-                for query_id, (key, sequence, label) in query_ids.items():
-                    hit = _select_diamond_hit(
-                        sequence,
-                        rows_by_query[query_id],
-                        label=label,
-                        debug=debug,
-                    )
-                    results[key] = _hit_outcome(hit) if hit is not None else _no_hit_outcome()
-        except SearchAborted as exc:
-            raise SequenceSearchError(str(exc)) from exc
-        except Exception as exc:
-            _diag_inc("diamond_exception")
-            for key, _sequence, _label in chunk:
-                results[key] = _error_outcome(f"DIAMOND batch exception: {exc}")
-            if debug:
-                print(f"{prefix} EXCEPTION: {exc}")
-
-    return results
-
-
-def _run_diamond_uniref90_search(query_sequence: str, label: str = "", debug: bool = False) -> Optional[BlastHit]:
-    """Run the optional DIAMOND fallback for one query via the batch path."""
-    outcome = _run_diamond_uniref90_batch(
-        [("query", query_sequence, label)],
-        debug=debug,
-    )["query"]
-    return _outcome_hit_or_raise(outcome, "DIAMOND/UniRef90")
-
-
-def run_blast_search(query_sequence: str, label: str = "", debug: bool = False) -> Optional[BlastHit]:
-    """Run Swiss-Prot BLASTP, then optional DIAMOND/UniRef90 fallback."""
-    swissprot = _run_blastp_swissprot_batch(
-        [("query", query_sequence, label)],
-        max_workers=1,
-        debug=debug,
-    )["query"]
-    if swissprot.is_error:
-        return _outcome_hit_or_raise(swissprot, "Swiss-Prot BLASTP")
-    if swissprot.hit is not None:
-        return swissprot.hit
-    diamond = _run_diamond_uniref90_batch(
-        [("query", query_sequence, label)],
-        debug=debug,
-    )["query"]
-    return _outcome_hit_or_raise(diamond, "DIAMOND/UniRef90")
 
 
 def classify_molecule_type(chain_data: Dict[str, Any], label: str = "", debug: bool = False) -> str:
@@ -1601,35 +1346,19 @@ def parallel_blast_search(
             chain["alignment_identity_percent"] = float(hit.pident)
             chain["query_coverage_percent"] = round(hit.qcov * 100, 6)
             chain["search_evalue"] = float(hit.evalue)
-            if hit.source == "blastp_swissprot":
-                source, target = chain.get("native_taxid"), _hit_taxid(hit.title)
-                checked = taxonomy and taxonomy.lineage(source) and taxonomy.lineage(target)
-                chain["lineage_check"] = "unavailable"
-                if checked:
-                    chain["lineage_check"] = "incompatible" if taxonomy.incompatible(source, target) else "compatible"
+            source, target = chain.get("native_taxid"), _hit_taxid(hit.title)
+            checked = taxonomy and taxonomy.lineage(source) and taxonomy.lineage(target)
+            chain["lineage_check"] = "unavailable"
+            if checked:
+                chain["lineage_check"] = "incompatible" if taxonomy.incompatible(source, target) else "compatible"
 
-            assign_uniprot = True
-            if hit.source == "diamond_uniref90":
-                assign_policy = str(_diamond_config().get("assign_uniprot_id", "never")).strip().lower()
-                assign_uniprot = assign_policy == "always" or (
-                    assign_policy == "high_confidence" and hit.confidence == "high"
-                )
-
-            if assign_uniprot and _is_uniprotkb_accession(hit.accession):
+            if _is_uniprotkb_accession(hit.accession):
                 chain["uniprot_id"] = hit.accession
-            elif assign_uniprot:
+            else:
                 _diag_inc("skip_non_uniprotkb_accession")
             chain["molecule_type"] = "Protein"
 
-            name = _protein_name_from_uniprot_title(hit.title) if hit.title else None
-            if name:
-                chain["molecule_name"] = name
-            else:
-                chain["molecule_name"] = (
-                    f"Matched {hit.database}: {hit.matched_id or hit.accession}"
-                    if hit.source == "diamond_uniref90"
-                    else f"Matched UniProt: {hit.accession}"
-                )
+            chain["molecule_name"] = _protein_name_from_uniprot_title(hit.title) or f"Matched UniProt: {hit.accession}"
 
             if debug:
                 src = hit.source
@@ -1760,37 +1489,17 @@ def parallel_blast_search(
     if len(to_blast) > 40:
         to_blast.sort(key=lambda t: t[0])
 
-    # Swiss-Prot remains the first fallback. DIAMOND receives only the unique,
-    # uncached sequences for which Swiss-Prot did not produce an accepted hit.
     swissprot_queries: List[Tuple[str, str, str]] = []
     for _qlen, seq_key, seq, targets in to_blast:
         label0 = targets[0][1] if targets else ""
         label_call = f"{label0} (+{len(targets) - 1} dup)" if len(targets) > 1 else label0
         swissprot_queries.append((seq_key, seq, label_call))
-    search_results = {
-        key: _coerce_search_outcome(value)
-        for key, value in _run_blastp_swissprot_batch(
-            swissprot_queries,
-            source_taxids=source_taxids,
-            max_workers=max_workers,
-            debug=debug,
-        ).items()
-    }
-
-    if diamond_uniref90_enabled():
-        misses: dict[str, list[str]] = {}
-        diamond_queries = []
-        for key, seq, label in swissprot_queries:
-            if key in search_results and search_results[key].status == "no_hit":
-                if seq not in misses:
-                    diamond_queries.append((key, seq, label))
-                misses.setdefault(seq, []).append(key)
-        if diamond_queries:
-            diamond = _run_diamond_uniref90_batch(diamond_queries, debug=debug)
-            for key, seq, _ in diamond_queries:
-                result = _coerce_search_outcome(diamond.get(key, _error_outcome("DIAMOND batch omitted a result")))
-                for context in misses[seq]:
-                    search_results[context] = replace(result, reason=search_results[context].reason)
+    search_results = _run_blastp_swissprot_batch(
+        swissprot_queries,
+        source_taxids=source_taxids,
+        max_workers=max_workers,
+        debug=debug,
+    )
 
     search_errors: List[str] = []
     for _qlen, seq_key, _seq, targets in to_blast:

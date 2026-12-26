@@ -37,6 +37,9 @@ def portable_artifact_stem(value: object) -> str:
 
     readable = re.sub(r"[^A-Za-z0-9._-]+", "_", raw)
     readable = re.sub(r"_+", "_", readable).strip("._-") or "artifact"
+    # A digest after the first dot leaves a Windows device name intact.
+    if "." in readable and readable.partition(".")[0].upper() in _WINDOWS_RESERVED:
+        readable = "_" + readable
     digest_suffix = f"--{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]}"
     maximum_prefix = MAX_ARTIFACT_STEM_BYTES - len(digest_suffix)
     prefix = readable[:maximum_prefix].rstrip("._-") or "artifact"

@@ -21,7 +21,7 @@ populates missing entries. See [prepared structures](prepared_structures.md).
 
 ## Pipeline
 
-1. Discover valid `.pdb`, `.cif`, and `.mmcif` files, including one gzip layer,
+1. Discover valid `.pdb`, `.ent`, `.cif`, and `.mmcif` files, including one gzip layer,
    and validate compressed and expanded input limits.
 2. Group files into optional expanded-size-bounded processing batches.
 3. Parse each batch once with Gemmi, derive a content-first structure identity,
@@ -29,7 +29,7 @@ populates missing entries. See [prepared structures](prepared_structures.md).
    residue, atom, and embedded SIFTS data.
 4. Annotate chains using embedded SIFTS, external SIFTS, and PDB/UniProt FASTA
    reference files in that precedence order.
-5. Run BLAST/DIAMOND fallback for unresolved protein chains.
+5. Search Swiss-Prot with BLASTP for eligible unresolved protein chains.
 6. Detect interactions with SciPy `cKDTree` distance searches and optionally write detailed tables,
    using the same polymer/occupancy selection and unique atom-site pair rule.
 7. Compact completed structures to chain metadata and polymer lengths, releasing atom coordinates.
@@ -50,6 +50,13 @@ The complete status/count interpretation is documented in
 Prepared-input analysis validates all supplied structures and fails rather
 than silently dropping a requested input. An adapter owns its publication policy.
 
+The input inventory enforces cumulative byte limits as it reads. Compressed
+files receive the smaller of the remaining expanded allowance and the
+per-file limit. During mixed analysis, consecutive reusable uploads are
+annotated as a group at their original position in the batch. Explicit
+prepared IDs follow uploads. This order determines both the manifest and
+which optional contact tables fit.
+
 Contact views retain all eligible alternative positions but count each pair of
 sites once; a site is identified within its structure/model/chain by author
 residue number, insertion code and atom name. Alternative residue names provide
@@ -68,10 +75,22 @@ native Gemmi objects in one address space and avoids interprocess copies.
 The full expanded source still counts toward input limits and its hash covers
 every byte.
 
+PDB input uses the [fixed X, Y and Z columns](https://www.wwpdb.org/documentation/file-format-content/format33/sect9.html).
+Before Gemmi can turn blanks or numeric prefixes into plausible values, Core
+marks invalid fields as nonfinite in a private parser input. The original
+bytes still supply the identity and digest. The mmCIF readers use Gemmi's
+numeric conversion and check exceptional spellings on the coordinate columns.
+Both formats use the same [eligibility check](contact-semantics-decision.md#coordinate-validity)
+before spatial indexing. No atom-key lookup is needed to flag a bad position.
+
 For large conventional mmCIF loops, `large_mmcif.py` reads chain-aligned
 fragments with Gemmi. The 4 MiB target extends to the next identifiable chain
 or model boundary. The parser retains the original model and chain order,
-collects sparse occupancy overrides and applies mapping limits across fragments.
+collects sparse occupancy and C-alpha overrides and applies mapping limits
+across fragments. Both parsers compare mmCIF atom names during the same
+metadata pass. Only differences that change C-alpha selection need a stored
+classification. The same atom key links it to the correct model and alternative
+position after chain parts merge.
 Atypical layouts and files with anisotropic atom data use the ordinary parser.
 This path still needs the decompressed bytes, native structure and metadata in
 memory. A single very large chain can exceed the fragment target.
@@ -85,14 +104,23 @@ the same atom-level distance checks as ordinary inputs.
 
 For large assemblies each contact pass caches up to 48 transformed trees
 with at most 250,000 positions in total. A larger tree is used temporarily.
-Reuse requires the same source selection, atom view and rigid transformation.
-Copies keep their own chain identities and contact rows. Identical ordered
+The [contact rules](contact-semantics-decision.md) allow an identical rigid
+motion on both partners to use the original measurement. Within one structure
+Core retains up to 4,096 counts and up to 4,096 complete witness lists with
+16,384 rows in total. Reuse requires the same source selections, model, atom
+view, order and radius. Larger results can be streamed again from the sources.
+Preparation and CSV use the same site indices. Copies keep their own chain
+identities and each output counts against its own budget. Identical ordered
 site labels, residue names, insertion codes and alternate labels can share
 group indices within a structure. The direct helpers
 `extract_coordinates` and `get_or_create_tree` read the current chain on
 each call.
 
-Raw residue records remain available for annotation and length computation.
+Raw residue records retain mmCIF polymer indices. Sequence extraction and
+length computation share the [observed position rules](contact-semantics-decision.md#observed-polymer-positions).
+Within one preparation, copies sharing the same selected source residue list
+reuse its sequence, molecule type and lengths. Different subsets have separate
+measurements. The original atom records remain intact.
 Gemmi entity role and polymer type select protein/DNA/RNA contact residues;
 when type metadata is absent, Gemmi's inferred polymer role is retained.
 Supported polymer chains also survive initial extraction when all residue names
@@ -122,7 +150,7 @@ zero-contact chains with eligible atoms remain. Model selection is unchanged.
   and compact UniProt/Pfam/CATH/SCOP2 tooltip attributes.
 - `pdb2net/reference_data.py`: cached loaders for PDB FASTA, SIFTS, and UniProt reference files.
 - `pdb2net/data_processor.py`: conversion from parsed structures to chain and atom dictionaries used by later stages.
-- `pdb2net/atom_metadata.py`: sparse preservation of occupancy values that Gemmi defaults would erase.
+- `pdb2net/atom_metadata.py` preserves exceptional occupancies and C-alpha assignments.
 - `pdb2net/contact_atoms.py`: shared contact selection, alternative-site counts and minimum-distance CSV witnesses.
 - `pdb2net/unknown_molecule_uniprot.py`: SIFTS, PDB FASTA, and UniProt FASTA annotation logic for known and unknown molecules.
 - `pdb2net/native_sources.py` extracts native author-chain TaxIDs and validates prepared metadata.
@@ -158,6 +186,12 @@ are omitted. `layout_engine` independently uses the historical raw strength
 reported contact count preserves `python_fast` coordinates and visual styles.
 Optional live Cytoscape runs its own force-directed layout; live coordinate
 equality is not implied by the headless guarantee.
+
+Headless layout uses stable node order within each component. Re-exporting
+an older network can move nodes while preserving its edges. CX2 represents
+border opacity on the portable 0–1 scale. The live Desktop style retains
+its byte-valued column. Integer attributes use signed 32-bit or 64-bit
+declarations as needed. Edge endpoints must be integer node IDs.
 
 The store contains measured within-structure chain contacts; cross-file
 identity links are constructed during output generation. The identity-link

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass, field as dataclass_field
 from itertools import zip_longest
 import json
 import math
@@ -10,13 +11,14 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import gemmi
 
+from .atom_metadata import cif_category
 from .config_loader import config
 from .input_contract import InputValidationError
 from .reference_data import is_uniprot_accession, uniprot_key
 from .residue_types import NUCLEIC_ACID_TYPES
 
 ANNOTATION_DATABASES = ("uniprot", "pfam", "cath", "scop2")
-ANNOTATION_PIPELINE_VERSION = "pdb2net-sifts-fasta-search-annotations-v7"
+ANNOTATION_PIPELINE_VERSION = "pdb2net-sifts-fasta-search-annotations-v8"
 NETWORK_ANNOTATION_RULES = {
     "use_embedded_sifts": {"type": "boolean", "default": True},
     "tooltip_fields": {
@@ -102,7 +104,8 @@ def network_annotation_config(values: Mapping[str, Any] | None = None) -> dict[s
 
 
 def _clean(value: Any) -> str | None:
-    if value is None:
+    # Gemmi category dictionaries decode unquoted '.' as False and '?' as None.
+    if value is None or value is False:
         return None
     cleaned = str(value).strip()
     if not cleaned or cleaned in {".", "?"}:
@@ -156,66 +159,65 @@ def _category_rows(category: Mapping[str, Sequence[Any]]) -> Iterable[dict[str, 
         }
 
 
-def _clean_chain_token(token: str | None) -> str | None:
-    # Preserve get_mmcif_category's decoding (including its '.' -> False)
-    # while reading column views rather than copying whole structural tables.
-    if token is None:
-        return None
-    return _clean(False if token == "." else gemmi.cif.as_string(token))
+@dataclass(slots=True)
+class _LabelMapping:
+    authors: set[str] = dataclass_field(default_factory=set)
+    entities: set[str] = dataclass_field(default_factory=set)
 
 
-def _chain_column(block: Any, tag: str):
-    column = block.find_values(tag)
-    # Category dictionaries retain suffix case, while find_values ignores it.
-    # Preserve existing mapping behavior rather than broaden tag recognition.
-    if column.tag and column.tag.partition(".")[2] == tag.partition(".")[2]:
-        return column
-    return ()
+def _add_chain_rows(mapped, labels, authors, entities):
+    # Work on column views. Consecutive atoms usually repeat the same mapping.
+    previous = None
+    for row in zip_longest(labels, authors, entities):
+        if row == previous:
+            continue
+        previous = row
+        label, author, entity = (_clean(gemmi.cif.as_string(v)) if v is not None else None for v in row)
+        if label:
+            mapping = mapped.setdefault(label, _LabelMapping())
+            if author:
+                mapping.authors.add(author)
+            if entity:
+                mapping.entities.add(entity)
 
 
 def add_atom_chain_mappings(block, mapped, previous_rows=0):
     """Check the limit across the entire table, including when it is read in parts."""
-    labels = _chain_column(block, "_atom_site.label_asym_id")
-    authors = _chain_column(block, "_atom_site.auth_asym_id")
-    count = previous_rows + max(len(labels), len(authors))
+    labels = block.find_values("_atom_site.label_asym_id")
+    authors = block.find_values("_atom_site.auth_asym_id")
+    entities = block.find_values("_atom_site.label_entity_id")
+    count = previous_rows + max(len(labels), len(authors), len(entities))
     if count > MAX_CHAIN_MAPPING_ROWS:
         raise InputValidationError(
             "STRUCTURE_ATOM_LIMIT_EXCEEDED",
             "The mmCIF atom table exceeds the supported annotation-mapping limit.",
         )
-    for label_raw, author_raw in zip(labels, authors):
-        label = _clean_chain_token(label_raw)
-        author = _clean_chain_token(author_raw)
-        if label and author:
-            mapped.setdefault(label, set()).add(author)
+    _add_chain_rows(mapped, labels, authors, entities)
     return count
 
 
-def _label_to_author_chains(block: Any, atom_mapped=None) -> dict[str, tuple[str, ...]]:
-    scheme_mapped: dict[str, set[str]] = {}
-    labels = _chain_column(block, "_pdbx_poly_seq_scheme.asym_id")
-    authors = _chain_column(block, "_pdbx_poly_seq_scheme.pdb_strand_id")
-    if max(len(labels), len(authors)) > MAX_CHAIN_MAPPING_ROWS:
+def _mapping_columns(block, prefix, *fields):
+    columns = tuple(block.find_values(prefix + field) for field in fields)
+    if any(len(column) > MAX_CHAIN_MAPPING_ROWS for column in columns):
         raise InputValidationError(
             "EMBEDDED_ANNOTATION_LIMIT_EXCEEDED",
-            "The mmCIF polymer scheme exceeds the supported chain-mapping limit "
+            f"The mmCIF {prefix} table exceeds the supported chain-mapping limit "
             f"of {MAX_CHAIN_MAPPING_ROWS} rows.",
         )
-    for label_raw, author_raw in zip_longest(labels, authors):
-        label = _clean_chain_token(label_raw)
-        author = _clean_chain_token(author_raw)
-        if label and author:
-            scheme_mapped.setdefault(label, set()).add(author)
+    return columns
+
+
+def _chain_mappings(block: Any, atom_mapped=None) -> dict[str, _LabelMapping]:
     if atom_mapped is None:
         atom_mapped = {}
         add_atom_chain_mappings(block, atom_mapped)
-    # The polymer scheme is authoritative when it mentions a label. Atom-site
-    # mappings are a fallback only, not a way to vote an ambiguous scheme away.
-    mapped = dict(scheme_mapped)
-    for label, authors in atom_mapped.items():
-        if label not in mapped:
-            mapped[label] = authors
-    return {key: tuple(sorted(values)) for key, values in mapped.items()}
+    # Missing scheme fields allow atom-site fallback. Conflicting declarations
+    # must stay visible even when one table repeats a mapping many times.
+    scheme = _mapping_columns(block, "_pdbx_poly_seq_scheme.", "asym_id", "pdb_strand_id", "entity_id")
+    _add_chain_rows(atom_mapped, *scheme)
+    labels, entities = _mapping_columns(block, "_struct_asym.", "id", "entity_id")
+    _add_chain_rows(atom_mapped, labels, (), entities)
+    return atom_mapped
 
 
 def _xref_database(value: Any) -> str | None:
@@ -240,22 +242,21 @@ def _deduplicate_segments(segments: Iterable[Mapping[str, Any]]) -> list[dict[st
 
 def extract_embedded_annotations(block: Any, atom_mapped=None) -> dict[str, Any]:
     """Extract compact SIFTS segment categories from one Gemmi CIF block."""
-    by_chain: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    label_map = _label_to_author_chains(block, atom_mapped)
+    by_label: dict[str, list[dict[str, Any]]] = {}
+    label_map = _chain_mappings(block, atom_mapped)
     invalid: Counter[str] = Counter()
     examples: dict[str, str] = {}
 
-    def reject(reason: str, row: Mapping[str, Any]) -> None:
-        invalid[reason] += 1
+    def reject(reason: str, label: str | None, count: int = 1) -> None:
+        invalid[reason] += count
         if reason not in examples:
-            label = _clean(row.get("asym_id"))
             examples[reason] = f"label_asym_id={label!r}" if label else "missing label_asym_id"
 
     def positive_range(start: int | None, end: int | None) -> bool:
         return start is not None and end is not None and start > 0 and end >= start
 
-    uniprot_category = block.get_mmcif_category("_pdbx_sifts_unp_segments.")
-    for row in _category_rows(uniprot_category or {}):
+    uniprot_category = cif_category(block, "_pdbx_sifts_unp_segments.")
+    for row in _category_rows(uniprot_category):
         label_chain = _clean(row.get("asym_id"))
         accession = _clean(row.get("unp_acc"))
         required_text = (
@@ -266,35 +267,29 @@ def extract_embedded_annotations(block: Any, atom_mapped=None) -> dict[str, Any]
             _clean(row.get("instance_id")),
         )
         if any(value is None for value in required_text):
-            reject("missing_required_field", row)
+            reject("missing_required_field", label_chain)
             continue
         if not is_uniprot_accession(accession):
-            reject("invalid_uniprot_accession", row)
+            reject("invalid_uniprot_accession", label_chain)
             continue
         best_raw = (_clean(row.get("best_mapping")) or "").upper()
         if best_raw not in {"Y", "N"}:
-            reject("invalid_best_mapping", row)
+            reject("invalid_best_mapping", label_chain)
             continue
         identity = _number(row.get("identity"))
         if identity is None or not 0.0 <= identity <= 1.0:
-            reject("invalid_identity", row)
+            reject("invalid_identity", label_chain)
             continue
         pdb_start = _integer(row.get("seq_id_start"))
         pdb_end = _integer(row.get("seq_id_end"))
         database_start = _integer(row.get("unp_start"))
         database_end = _integer(row.get("unp_end"))
         if not positive_range(pdb_start, pdb_end) or not positive_range(database_start, database_end):
-            reject("invalid_range", row)
+            reject("invalid_range", label_chain)
             continue
-        author_chains = label_map.get(str(label_chain), ())
-        if len(author_chains) != 1:
-            reject("unresolvable_label_asym_id", row)
-            continue
-        author_chain = author_chains[0]
         segment = {
             "database": "uniprot",
             "accession": accession,
-            "chain_id": author_chain,
             "label_asym_id": label_chain,
             "entity_id": required_text[0],
             "segment_id": required_text[3],
@@ -306,10 +301,10 @@ def extract_embedded_annotations(block: Any, atom_mapped=None) -> dict[str, Any]
             "best_mapping": best_raw == "Y",
             "identity": identity,
         }
-        by_chain.setdefault(author_chain, {}).setdefault("uniprot", []).append(segment)
+        by_label.setdefault(label_chain, []).append(segment)
 
-    xref_category = block.get_mmcif_category("_pdbx_sifts_xref_db_segments.")
-    for row in _category_rows(xref_category or {}):
+    xref_category = cif_category(block, "_pdbx_sifts_xref_db_segments.")
+    for row in _category_rows(xref_category):
         database = _xref_database(row.get("xref_db"))
         label_chain = _clean(row.get("asym_id"))
         accession = _clean(row.get("xref_db_acc"))
@@ -322,24 +317,18 @@ def extract_embedded_annotations(block: Any, atom_mapped=None) -> dict[str, Any]
             _clean(row.get("instance_id")),
         )
         if not database or any(value is None for value in required_text):
-            reject("missing_or_unknown_xref_field", row)
+            reject("missing_or_unknown_xref_field", label_chain)
             continue
         pdb_start = _integer(row.get("seq_id_start"))
         pdb_end = _integer(row.get("seq_id_end"))
         if not positive_range(pdb_start, pdb_end):
-            reject("invalid_range", row)
+            reject("invalid_range", label_chain)
             continue
-        author_chains = label_map.get(str(label_chain), ())
-        if len(author_chains) != 1:
-            reject("unresolvable_label_asym_id", row)
-            continue
-        author_chain = author_chains[0]
         segment = {
             "database": database,
             "source_database": required_text[2],
             "accession": accession,
             "domain_name": _clean(row.get("domain_name")),
-            "chain_id": author_chain,
             "label_asym_id": label_chain,
             "entity_id": required_text[0],
             "segment_id": required_text[4],
@@ -347,7 +336,28 @@ def extract_embedded_annotations(block: Any, atom_mapped=None) -> dict[str, Any]
             "pdb_start": pdb_start,
             "pdb_end": pdb_end,
         }
-        by_chain.setdefault(author_chain, {}).setdefault(database, []).append(segment)
+        by_label.setdefault(label_chain, []).append(segment)
+
+    by_chain: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    polymer_ids, = _mapping_columns(block, "_entity_poly.", "entity_id")
+    polymer_entities = {entity for token in polymer_ids
+                        if (entity := _clean(gemmi.cif.as_string(token)))}
+    for label, segments in by_label.items():
+        mapping = label_map.get(label)
+        if not mapping or len(mapping.authors) != 1:
+            reject("unresolvable_label_asym_id", label, len(segments))
+            continue
+        author, = mapping.authors
+        # A minimal CIF may lack structural entity declarations. In that case
+        # all segments for this label must agree, independent of their order.
+        entities = mapping.entities or {segment["entity_id"] for segment in segments}
+        for segment in segments:
+            entity = segment["entity_id"]
+            if entities != {entity} or (polymer_entities and entity not in polymer_entities):
+                reject("inconsistent_entity_id", label)
+                continue
+            segment["chain_id"] = author
+            by_chain.setdefault(author, {}).setdefault(segment["database"], []).append(segment)
 
     counts: Counter[str] = Counter()
     for databases in by_chain.values():
@@ -390,7 +400,8 @@ def apply_embedded_annotations(
         databases = chain.get("embedded_annotations", by_chain.get(chain_id, {}))
         if not isinstance(databases, Mapping) or not databases:
             continue
-        if "assembly_id" in chain and "residues" in chain:
+        if "residues" in chain:
+            # Different models can use the same author ID for different labels.
             labels = {res.get("subchain") for res in chain["residues"]}
             databases = {db: [s for s in segments if s.get("label_asym_id") in labels]
                          for db, segments in databases.items()}
@@ -476,8 +487,6 @@ def unassigned_reason(chain):
         return "nucleic_acid"
     if chain.get("annotation_confidence") == "ambiguous":
         return "multiple_sifts_accessions"
-    if chain.get("annotation_source") == "diamond_uniref90":
-        return "uniref_cluster_only"
     if chain.get("annotation_source") == "blastp_swissprot" and chain.get("matched_id"):
         return "invalid_uniprot_accession"
     return chain.get("search_skipped") or chain.get("swissprot_decision") or "unassigned"
@@ -590,18 +599,19 @@ EMBEDDED_SEGMENT_FIELDS = {
     "best_mapping",
     "identity",
 }
+
+
 def validate_embedded_annotations(
     chain: Mapping[str, Any], chain_id: str, *, error_code: str = "INVALID_STRUCTURE_FACTS"
 ) -> None:
     embedded = chain.get("embedded_annotations", {})
-    if not embedded:
-        return
     if not isinstance(embedded, dict) or any(
-        key not in {"uniprot", "pfam", "cath", "scop2"} for key in embedded
+        key not in ANNOTATION_DATABASES for key in embedded
     ):
         raise InputValidationError(
             error_code, "Embedded annotations are invalid."
         )
+    entities: dict[str, str] = {}
     for database, segments in embedded.items():
         if not isinstance(segments, list) or len(segments) > MAX_EMBEDDED_SEGMENTS_PER_CHAIN:
             raise InputValidationError(
@@ -618,20 +628,31 @@ def validate_embedded_annotations(
                 if (
                     not isinstance(value, (str, int, float, bool))
                     or isinstance(value, str)
-                    and len(value) > 2_000
+                    and len(value) > MAX_EMBEDDED_FIELD_LENGTH
                     or isinstance(value, float)
                     and not math.isfinite(value)
                 ):
                     raise InputValidationError(
                         error_code, "Embedded annotation value is invalid."
                     )
+            for key in ("accession", "chain_id", "label_asym_id", "entity_id", "segment_id", "instance_id"):
+                value = segment.get(key)
+                if not isinstance(value, str) or _clean(value) != value:
+                    raise InputValidationError(
+                        error_code, "Embedded annotation identifier is invalid."
+                    )
+            label, entity = segment["label_asym_id"], segment["entity_id"]
             if (
                 segment.get("database") != database
-                or segment.get("chain_id") != chain_id
-                or not isinstance(segment.get("accession"), str)
+                or segment["chain_id"] != chain_id
+                or entities.setdefault(label, entity) != entity
             ):
                 raise InputValidationError(
                     error_code, "Embedded annotation chain is invalid."
+                )
+            if database != "uniprot" and _xref_database(segment.get("source_database")) != database:
+                raise InputValidationError(
+                    error_code, "Embedded annotation source database is invalid."
                 )
             pdb_start, pdb_end = segment.get("pdb_start"), segment.get("pdb_end")
             if (
@@ -654,8 +675,7 @@ def validate_embedded_annotations(
                     or not isinstance(segment.get("best_mapping"), bool)
                     or isinstance(identity_value, bool)
                     or not isinstance(identity_value, (int, float))
-                    or not math.isfinite(float(identity_value))
-                    or not 0 <= float(identity_value) <= 1
+                    or not 0 <= identity_value <= 1
                     or isinstance(database_start, bool)
                     or not isinstance(database_start, int)
                     or isinstance(database_end, bool)

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import gemmi
 
-from .atom_metadata import _cif_records, add_occupancy_records
+from .atom_metadata import AtomMetadata, _cif_records, add_occupancy_records, read_mmcif_atoms
 from .network_annotations import add_atom_chain_mappings
 
 LARGE_CIF_BYTES = 64 * 1024**2
@@ -45,7 +45,7 @@ def read_atom_blocks(payload, bounds, block, file_path):
     header = payload[start:rows]
     headers = header.lower().split()[1:]
     structure = gemmi.make_structure_from_block(block)
-    mapping, occupancies = {}, {}
+    mapping, metadata = {}, AtomMetadata()
     total = 0
     # Residue assignment in each fragment needs the source's entity declarations.
     entities = []
@@ -61,11 +61,11 @@ def read_atom_blocks(payload, bounds, block, file_path):
         for item in entities:
             fragment.add_item(item)
         total = add_atom_chain_mappings(fragment, mapping, total)
-        add_occupancy_records(occupancies, _cif_records(fragment), file_path)
-        part = gemmi.make_structure_from_block(fragment)
+        add_occupancy_records(metadata.occupancies, _cif_records(fragment, metadata), file_path)
+        part = read_mmcif_atoms(fragment, payload, rows, stop)
         for model in part:
             target = structure.find_or_add_model(model.num)
             for chain in model:
                 target.add_chain(chain)
         rows = stop
-    return structure, mapping, occupancies
+    return structure, mapping, metadata

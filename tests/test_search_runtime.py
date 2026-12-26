@@ -104,15 +104,13 @@ def test_timeout_escalates_and_reaps_term_ignoring_child(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Fake backend executable uses a POSIX shebang")
-@pytest.mark.parametrize("backend", ["blast", "diamond"])
-def test_search_timeout_is_an_error_and_removes_query_files(tmp_path, monkeypatch, backend):
+def test_search_timeout_is_an_error_and_removes_query_files(tmp_path, monkeypatch):
     marker = tmp_path / "started"
     tool = tmp_path / "fake-search"
     tool.write_text(f"#!{sys.executable}\n" + f'''
 import sys,time
 from pathlib import Path
-flag = '--out' if '--out' in sys.argv else '-out'
-output = Path(sys.argv[sys.argv.index(flag)+1])
+output = Path(sys.argv[sys.argv.index('-out')+1])
 Path({str(marker)!r}).write_text(str(output.parent))
 time.sleep(1.8)
 output.write_text('')
@@ -121,13 +119,8 @@ output.write_text('')
     monkeypatch.setitem(matcher.config, "sequence_search_timeout_seconds", 1)
     monkeypatch.setitem(matcher.config, "blastp_executable", str(tool))
     monkeypatch.setitem(matcher.config, "blast_db_path", str(tmp_path))
-    monkeypatch.setitem(matcher.config, "diamond", {
-        "enabled": True, "executable": str(tool), "uniref90_db_path": str(tmp_path / "unused.dmnd"),
-        "temp_dir": str(tmp_path),
-    })
-    search = matcher._run_blastp_swissprot_batch if backend == "blast" else matcher._run_diamond_uniref90_batch
     with pytest.raises(matcher.SequenceSearchError, match="time limit of 1 seconds"):
-        search([("probe", "A" * 40, "probe")])
+        matcher._run_blastp_swissprot_batch([("probe", "A" * 40, "probe")])
     assert marker.exists()
     assert not Path(marker.read_text()).exists()
 
@@ -214,16 +207,14 @@ with tempfile.TemporaryDirectory() as temp:
     assert not Path(output).parent.exists()
 
 
-def test_timeout_aborts_annotation_without_cache_or_diamond(monkeypatch):
+def test_timeout_aborts_annotation_without_cache_write(monkeypatch):
     def fail(*args, **kwargs):
         raise matcher.SequenceSearchError("BLASTP exceeded the configured time limit of 1 seconds")
     def forbidden(*args, **kwargs):
-        raise AssertionError("A timeout must not be cached or forwarded to DIAMOND")
+        raise AssertionError("A timeout must not be cached")
     monkeypatch.setattr(matcher, "_cache_get", lambda key: None)
     monkeypatch.setattr(matcher, "_cache_put", forbidden)
     monkeypatch.setattr(matcher, "_run_blastp_swissprot_batch", fail)
-    monkeypatch.setattr(matcher, "_run_diamond_uniref90_batch", forbidden)
-    monkeypatch.setitem(matcher.config, "diamond", {"enabled": True})
     data = [{"pdb_id": "LOCAL", "file_path": "local.pdb", "atom_data": [
         {"chain_id": "A", "unique_chain_id": "LOCAL:A", "uniprot_id": None,
          "molecule_type": "Protein", "residues": [{"residue_name": "ALA"}] * 40}]}]

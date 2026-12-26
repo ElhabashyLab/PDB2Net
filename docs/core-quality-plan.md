@@ -2,14 +2,55 @@
 
 Assembly and numbered model selection require capabilities 4, CLI 3, output
 3.2 and facts 2. Verify raw and prepared geometry with the focused coordinate
-tests and the original-coordinate regression suite. The local Python 3.12
-suite passed 971 tests, including the independent 1A8O BIOMT checks,
+tests and the original-coordinate regression suite. The policy 6 verification
+passed 1,277 tests on Python 3.12 on Linux, including the independent 1A8O BIOMT checks,
 the model/assembly selection matrix, large-file regressions, mutable-chain
 coordinate checks, exact query grouping across batches and contact-label
 validation at the text and length boundaries. Web export checks cover optional
 CSV limits, shared pairs across assemblies, complete validation of started
 streams and strict CSV-only jobs. An installed package reproduced the
 four separate 8CTA contact tables from raw and prepared inputs.
+The installed wheel also passed the isolated raw/prepared pipeline check on
+Python 3.12. The current suite runs the three documented examples, checks
+the contact CSV against a literal data row, and verifies that the timed-out
+batch actually started its child. Native Windows and live Cytoscape rendering
+remain separate platform checks.
+
+Parser policy v9 retains diagnostics for supported chains containing only H/D.
+It preserves the v8 checks for PDB identity claims and embedded mapping evidence
+and handles mixed-case mmCIF field names. It retains the v7 checks for
+missing, malformed and nonfinite coordinates on
+eligible atoms. Raw runs report the affected file and retain valid inputs.
+Local controls with seven valid structures preserved all 1,748,832 contact
+rows including unrounded distances. The candidate search scales extreme
+finite coordinates before squaring when needed.
+
+The [observed polymer position rules](contact-semantics-decision.md#observed-polymer-positions)
+give 1CBN a length of 46 residues and one `X` each at positions 22 and 25.
+An independent local comparison confirmed the same sequence from mmCIF,
+a PDB conversion and reordered mmCIF rows. Against a single-entry BLAST
+database, the search returned P01542 with 44 of 46 identical positions.
+This control cannot establish specificity against competing accessions.
+The [Swiss-Prot selection tests](runtime-reference-decisions.md#swiss-prot-selection-and-native-lineage)
+cover exact top ranks with and without `X`, reversed accessions, missing and
+conflicting lineages, and the selected alignment's own identity threshold.
+
+Contact policy `pdb2net-distance-classification-v5` uses the mmCIF chemical
+atom name for C-alpha selection. Renaming only the author's C-alpha atoms
+in copies of 1TUP and NextGen 8ALY preserved all nine and 52 chain edges,
+respectively. A separate atom-name swap kept four true C-alpha pairs below
+the ten-pair minimum. The previous classification counted 14.
+
+The current policy retains the v4 correction for inclusive
+5 Å and 12 Å contacts through a common rigid motion. A local check of 24,000
+translated pairs at the cutoff and 0.001 Å to either side reproduced 669
+missed boundary contacts with v3 and found no discrepancies with v4 or v5.
+Separate placements, rounded matrices and composed operators have focused
+regressions. The installed wheel passed the raw/prepared pipeline check
+on both Python versions.
+Rebuild [prepared facts and contacts](prepared_structures.md) together
+before switching readers to the current geometry profile. This includes
+stores with v5 contact measurements and earlier sequence or length policies.
 
 The following measurements describe the earlier output 3.1 and facts 1 baseline.
 
@@ -97,14 +138,14 @@ offline preparation together before publishing newly accepted entries.
 
 ## Earlier profile-changing audit corrections
 
-Four audit findings established the current geometry/annotation baseline:
+Four audit findings established the earlier geometry and annotation baseline.
 
 - Structural sequences retain SEC as U and PYL as O. Existing search masking
-  of O remains unchanged. Prepared sequence/type policy is now
+  of O remains unchanged. Prepared sequence/type policy became
   `polymer-residues-v2`.
 - Contact decisions at numerical cutoff boundaries use exact decimal squared
-  distances, with bounded KD-tree candidate selection. Contact policy is now
-  `pdb2net-distance-classification-v3`; just-outside pairs remain excluded.
+  distances, with bounded KD-tree candidate selection. That change introduced
+  `pdb2net-distance-classification-v3` and kept just-outside pairs excluded.
 - Same-accession, equal-bitscore HSP reduction prefers the lower E-value.
   Swiss-Prot search selection policy 4 invalidates earlier cached decisions.
 - Combined protein metadata uses only chains in its linked component, including

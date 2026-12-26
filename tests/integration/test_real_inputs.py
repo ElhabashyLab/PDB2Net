@@ -56,8 +56,13 @@ def assert_extracted_facts(processed, expected):
 
 
 def assert_contacts(actual, expected, *, model=1):
-    observed = {tuple(sorted([r["chain_a"].split(":")[-1], r["chain_b"].split(":")[-1]])): r
-                for r in actual if r.get("model_index", 1) == model}
+    observed = {}
+    for row in actual:
+        if row.get("model_index", 1) != model:
+            continue
+        pair = tuple(sorted((row["chain_a"].split(":")[-1], row["chain_b"].split(":")[-1])))
+        assert pair not in observed, f"Duplicate contact for model {model}, chains {pair}"
+        observed[pair] = row
     accepted = {tuple(row["chains"]): row for row in expected if row["accepted"]}
     assert observed.keys() == accepted.keys()
     for pair, row in accepted.items():

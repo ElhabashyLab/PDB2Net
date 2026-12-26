@@ -50,7 +50,7 @@ def calculate_python_fast_layout(
     """
     import networkx as nx
 
-    node_ids = _node_ids(nodes_df)
+    node_ids = sorted(_node_ids(nodes_df))
     node_count = len(node_ids)
 
     if node_count == 0:
@@ -82,7 +82,15 @@ def calculate_python_fast_layout(
         final_positions: PositionMap = {}
 
         for index, component in enumerate(components):
-            sub_graph = graph.subgraph(component)
+            # Subgraph views can iterate small components in hash order. The
+            # spring seed assigns coordinates in the graph's node order.
+            if len(components) == 1:
+                sub_graph = graph
+            else:
+                ordered_nodes = sorted(component)
+                sub_graph = nx.Graph()
+                sub_graph.add_nodes_from(ordered_nodes)
+                sub_graph.add_edges_from(graph.edges(ordered_nodes, data=True))
             sub_node_count = len(component)
             sub_scale = 100.0 + (math.sqrt(sub_node_count) * 60.0)
             sub_seed = (seed + index) & 0xFFFFFFFF

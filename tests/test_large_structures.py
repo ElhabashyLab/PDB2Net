@@ -2,6 +2,7 @@
 import gzip
 import hashlib
 import pickle
+import re
 from pathlib import Path
 
 import gemmi
@@ -28,6 +29,23 @@ def force_splitting(monkeypatch, size=1):
     monkeypatch.setattr(file_parser, "LARGE_CIF_BYTES", 1)
     monkeypatch.setattr(pipeline, "LARGE_CIF_BYTES", 1)
     monkeypatch.setattr(large_mmcif, "CHUNK_BYTES", size)
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_cif_field_case_preserves_assemblies_and_contact_rows(tmp_path, monkeypatch, chunked):
+    source = DATA / "1a8o.cif"
+    text = source.read_text()
+    variant = tmp_path / source.name
+    variant.write_text(re.sub(r"^_\S+", lambda m: m[0].swapcase(), text, flags=re.MULTILINE))
+    expected_rows, actual_rows = [], []
+    expected = prepare_structure(source, contact_sink=expected_rows.append)
+    if chunked:
+        force_splitting(monkeypatch, 4096)
+        assert file_parser._coordinate_bounds(variant.read_bytes())
+    actual = prepare_structure(variant, contact_sink=actual_rows.append)
+    for key in ("coordinates", "chains", "pairs"):
+        assert actual[key] == expected[key]
+    assert actual_rows == expected_rows and len(actual_rows) == 262
 
 
 def source_bytes():
@@ -83,6 +101,45 @@ def test_chunks_preserve_quoted_chain_names_and_all_models(tmp_path, monkeypatch
     assert result == expected
 
 
+def test_ca_selection_follows_each_model_across_fragments(tmp_path, monkeypatch):
+    source = source_bytes().replace(b" A-1 CA 42", b" A-1 CX 42").replace(b" A-1 N 42", b" A-1 CA 42")
+    source = source.replace(b" C CA . ALA Y", b" C ? . ALA Y")
+    path = tmp_path / "1abc.cif.gz"
+    path.write_bytes(gzip.compress(source))
+    config["structure_model_policy"] = "all"
+    for chunked in (False, True):
+        if chunked:
+            force_splitting(monkeypatch)
+        parsed = pipeline.process_single_file(str(path))
+        warning, = parsed["input_warnings"]
+        assert warning["code"] == "MMCIF_ATOM_LABEL_FALLBACK" and "2" in warning["message"]
+        _, ca = contact_views(parsed["atom_data"], prepare=True)
+        assert len(ca) == 6
+        assert [view.coordinates.tolist() for view in ca.values()] == [[[1., 0., 0.]]] * 6
+
+
+def test_nextgen_ca_names_use_chemical_labels_in_both_parsers(tmp_path, monkeypatch):
+    original = DATA.parents[1] / "nextgen/pdb_00008aly_xyz-enrich.cif"
+    path = tmp_path / original.name
+    path.write_bytes(original.read_bytes().replace(b" E CA 1", b" E CX 1"))
+    for chunked in (False, True):
+        if chunked:
+            force_splitting(monkeypatch)
+        parsed = pipeline.process_single_file(str(path))
+        assert parsed["input_kind"] == "nextgen_enriched_mmcif"
+        chain, = parsed["atom_data"]
+        assert [p.atom_name for p in ContactView(chain, "ca").positions] == ["CX", "CX"]
+
+
+def test_nextgen_coordinate_failure_precedes_fragment_contact_export(tmp_path, monkeypatch):
+    original = DATA.parents[1] / "nextgen/pdb_00008aly_xyz-enrich.cif"
+    path = tmp_path / (original.name + ".gz")
+    path.write_bytes(gzip.compress(original.read_bytes().replace(b"229.550", b"?")))
+    force_splitting(monkeypatch)
+    with pytest.raises(InputValidationError, match="INVALID_ATOM_COORDINATES"):
+        prepare_structure(path, contact_sink=lambda _: pytest.fail("No incomplete contact stream"))
+
+
 def test_chunked_atom_limit_is_global(tmp_path, monkeypatch):
     path = tmp_path / "1abc.cif"
     path.write_bytes(source_bytes())
@@ -90,6 +147,25 @@ def test_chunked_atom_limit_is_global(tmp_path, monkeypatch):
     monkeypatch.setattr(network_annotations, "MAX_CHAIN_MAPPING_ROWS", 17)
     with pytest.raises(InputValidationError, match="STRUCTURE_ATOM_LIMIT_EXCEEDED"):
         pipeline.process_single_file(str(path))
+
+
+@pytest.mark.parametrize("axis", ["Cartn_x", "Cartn_y", "Cartn_z"])
+@pytest.mark.parametrize("token", ["?", ".", "NaN", "Inf", "4.000a", "+-4", "1.0()", None])
+def test_invalid_mmcif_coords_are_file_errors_in_both_parsers(tmp_path, monkeypatch, axis, token):
+    block = gemmi.cif.read_string(source_bytes())[0]
+    column = block.find_values("_atom_site." + axis)
+    if token is None:
+        column.erase()
+    else:
+        column[7] = token  # Third chain of the selected model, after earlier valid atoms.
+    path = tmp_path / "1abc.mmcif.gz"
+    path.write_bytes(gzip.compress(block.as_string().replace("\n_exptl.", "\n#\n_exptl.").encode()))
+    for chunked in (False, True):
+        if chunked:
+            force_splitting(monkeypatch)
+            assert file_parser._coordinate_bounds(gzip.decompress(path.read_bytes()))
+        with pytest.raises(InputValidationError, match="INVALID_ATOM_COORDINATES"):
+            pipeline.process_single_file(str(path))
 
 
 def test_identity_reuses_original_but_copy_limits_still_apply(monkeypatch):

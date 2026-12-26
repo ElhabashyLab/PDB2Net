@@ -40,7 +40,7 @@ def geometry_profile():
         "facts_schema": STRUCTURE_FACTS_SCHEMA_VERSION,
         "parser": PARSER_SEMANTICS, "gemmi": gemmi.__version__,
         "contacts": INTERACTION_PIPELINE_VERSION,
-        "sequence_type_policy": "polymer-residues-v2", "length_policy": "polymer-length-v4",
+        "sequence_type_policy": "polymer-residues-v3", "length_policy": "polymer-length-v5",
         "source_scope": "original_and_assemblies_v1", "structure_model_policy": "auto",
         "ca_radius": 12.0, "all_atoms_radius": 5.0,
     }

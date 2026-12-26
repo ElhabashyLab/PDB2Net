@@ -25,6 +25,26 @@ def _set_limits(monkeypatch, **overrides) -> None:
     monkeypatch.setitem(pipeline.config, "resource_limits", limits)
 
 
+@pytest.mark.parametrize("compressed", [True, False])
+def test_stop_inspecting_as_soon_as_aggregate_limit_is_exceeded(tmp_path, monkeypatch, compressed):
+    paths = [tmp_path / (name + (".cif.gz" if compressed else ".cif")) for name in "abc"]
+    for p in paths:
+        p.write_bytes(gzip.compress(b"x" * 7) if compressed else b"x" * 7)
+    limit = "max_total_input_expanded_bytes" if compressed else "max_total_input_bytes"
+    _set_limits(monkeypatch, **{limit: 12})
+    original = pipeline.read_validated_structure_bytes
+    seen = []
+    def checked(path, **kwargs):
+        seen.append((Path(path).name, kwargs["maximum_expanded_bytes"]))
+        return original(path, **kwargs)
+    monkeypatch.setattr(pipeline, "read_validated_structure_bytes", checked)
+    with pytest.raises(InputValidationError) as error:
+        pipeline.inspect_input_files([str(p) for p in paths])
+    assert error.value.code == ("INPUT_TOTAL_EXPANDED_BYTES_LIMIT_EXCEEDED" if compressed else "INPUT_TOTAL_BYTES_LIMIT_EXCEEDED")
+    assert seen == ([("a.cif.gz", 12), ("b.cif.gz", 5)] if compressed else [("a.cif", None)])
+    assert pipeline.inspect_input_files([str(p) for p in paths], enforce_aggregate_limits=False).total_expanded_bytes == 21
+
+
 def test_input_limits_fail_before_parsing(tmp_path: Path, monkeypatch) -> None:
     first = tmp_path / "a.cif"
     second = tmp_path / "b.cif"
@@ -285,17 +305,17 @@ def test_annotation_summary_counts_sifts_and_database_hits() -> None:
                     {
                         "chain_id": "B",
                         "uniprot_id": "P22222",
-                        "annotation_source": "blast_swissprot",
+                        "annotation_source": "blastp_swissprot",
                         "matched_database": "Swiss-Prot",
                         "annotation_confidence": "high",
                     },
                     {
                         "chain_id": "C",
                         "uniprot_id": None,
-                        "annotation_source": "diamond_uniref90",
-                        "matched_database": "UniRef90",
-                        "matched_id": "UniRef90_P33333",
-                        "annotation_confidence": "medium",
+                        "annotation_source": "embedded_sifts",
+                        "matched_database": "UniProtKB",
+                        "matched_id": "P33333,Q44444",
+                        "annotation_confidence": "ambiguous",
                     },
                     {"chain_id": "D", "uniprot_id": None},
                 ],
@@ -306,15 +326,15 @@ def test_annotation_summary_counts_sifts_and_database_hits() -> None:
     assert summary["chains_total"] == 4
     assert summary["chains_annotated"] == 3
     assert summary["uniprot_assigned"] == summary["uniprot_unassigned"] == 2
-    assert summary["unassigned_by_reason"] == {"uniref_cluster_only": 1, "unassigned": 1}
+    assert summary["unassigned_by_reason"] == {"multiple_sifts_accessions": 1, "unassigned": 1}
     assert summary["chains_unannotated"] == 1
     assert summary["by_source"] == {
-        "blast_swissprot": 1,
-        "diamond_uniref90": 1,
+        "blastp_swissprot": 1,
+        "embedded_sifts": 1,
         "sifts": 1,
     }
-    assert summary["by_database"] == {"Swiss-Prot": 1, "UniProtKB": 1, "UniRef90": 1}
-    assert summary["by_confidence"] == {"high": 1, "medium": 1, "not_reported": 1}
+    assert summary["by_database"] == {"Swiss-Prot": 1, "UniProtKB": 2}
+    assert summary["by_confidence"] == {"high": 1, "ambiguous": 1, "not_reported": 1}
 
 
 def test_invalid_accession_is_distinct_from_a_successful_alignment():

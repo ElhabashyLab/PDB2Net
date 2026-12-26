@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Iterable
+from typing import Iterable, Iterator
 
 
 AMINO_ACIDS = {
@@ -36,32 +36,68 @@ def normalize_residue_name(name: object) -> str:
     return MODIFIED_RESIDUES_3TO3.get(residue, residue)
 
 
-def count_polymer_lengths(residue_names: Iterable[object]) -> tuple[int, int]:
-    """Count observed residue records by polymer role/type, or legacy names.
-
-    Explicit nonpolymers and other polymer types do not contribute. Without
-    usable type metadata, retain the existing name-based interpretation.
-    Atom alternatives and occupancy do not affect the number of records.
-    """
-    aa_count = 0
-    nt_count = 0
-    for raw_name in residue_names:
-        if isinstance(raw_name, Mapping):
-            if raw_name.get("is_polymer") is False:
-                continue
-            kind = raw_name.get("polymer_type")
-            if kind in {"PeptideL", "PeptideD", "CyclicPseudoPeptide"}:
-                aa_count += 1
-                continue
-            if kind in {"Dna", "Rna", "DnaRnaHybrid"}:
-                nt_count += 1
-                continue
-            if kind not in (None, "", "Unknown"):
-                continue
-            raw_name = raw_name.get("residue_name")
-        name = normalize_residue_name(raw_name)
+def _length_unit(name, kind):
+    if kind in (None, "", "Unknown"):
         if name in AMINO_ACIDS:
+            return "aa"
+        if name in DNA_RESIDUES or name in RNA_RESIDUES:
+            return "nt"
+    elif kind in POLYMER_MOLECULE_TYPES:
+        return "aa" if POLYMER_MOLECULE_TYPES[kind] == "Protein" else "nt"
+    return None
+
+
+def observed_positions(residues: Iterable[object]) -> Iterator[tuple[str | None, str | None]]:
+    """Yield one normalized name and length unit per observed position in one chain.
+
+    A missing name denotes conflicting identities. All source records,
+    including alternative atoms, remain intact for contact measurement.
+    """
+    subchains = {}
+    for index, residue in enumerate(residues):
+        if not isinstance(residue, Mapping):
+            residue = {"residue_name": residue}
+        if residue.get("is_polymer") is False:
+            continue
+        subchain = residue.get("subchain")
+        label = residue.get("label_seq_id")
+        number = residue.get("residue_number")
+        kind = residue.get("polymer_type")
+        author = (number, residue.get("insertion_code") or "") if number is not None else None
+        # Untyped legacy lists without polymer metadata count each entry.
+        if not subchain and label is None and kind not in POLYMER_MOLECULE_TYPES:
+            author = None
+        subchains.setdefault(subchain, []).append((label, author, index, residue))
+
+    for entries in subchains.values():
+        # A usable label sequence must cover the subchain and never collapse
+        # different author positions (including insertions) onto one label.
+        authors = {}
+        numbered = all(type(label) is int and label > 0 and authors.setdefault(label, author) == author
+                       for label, author, _, _ in entries)
+        positions = {}
+        for label, author, index, residue in entries:
+            site = label if numbered else author or index
+            name = normalize_residue_name(residue.get("residue_name") or residue.get("resname"))
+            unit = _length_unit(name, residue.get("polymer_type"))
+            if site in positions:
+                previous, old_unit = positions[site]
+                if name != previous:
+                    name = None
+                unit = unit or old_unit
+            positions[site] = name, unit
+        # PDB author numbers need not increase. Keep the first observed
+        # order unless a reliable mmCIF sequence index supplies the order.
+        for site in sorted(positions) if numbered else positions:
+            yield positions[site]
+
+
+def count_polymer_lengths(residue_names: Iterable[object]) -> tuple[int, int]:
+    """Count observed amino-acid and nucleotide positions, independent of occupancy."""
+    aa_count = nt_count = 0
+    for _, unit in observed_positions(residue_names):
+        if unit == "aa":
             aa_count += 1
-        elif name in DNA_RESIDUES or name in RNA_RESIDUES:
+        elif unit == "nt":
             nt_count += 1
     return aa_count, nt_count

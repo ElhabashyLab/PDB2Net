@@ -31,6 +31,7 @@ headless CX2 export and does not install Cytoscape integration:
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
+python3 -m pip install --upgrade pip==26.3.1
 python3 -m pip install .
 ```
 

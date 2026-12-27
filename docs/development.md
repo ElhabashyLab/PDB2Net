@@ -9,7 +9,7 @@ Create a virtual environment and install the package in editable mode:
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install --upgrade pip setuptools wheel
+python3 -m pip install --upgrade pip==26.3.1 setuptools wheel
 python3 -m pip install -e ".[dev]"
 ```
 
